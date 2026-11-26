@@ -3171,6 +3171,18 @@ class GetDownlineData(APIView):
             system_count = counted.filter(status=True).count()
             inactive_count = counted.filter(status=False).count()
 
+        # The header's system count is the active IRs plus the Players, so the
+        # Players are counted here separately (they stay out of the IR figures
+        # above, and out of the retention ratio, which is about IRs).
+        if ir.ir_access_level in (AccessLevel.ADMIN, AccessLevel.CTC):
+            player_pool = Ir.objects.all() if ir.ir_access_level == AccessLevel.ADMIN else ir.get_all_downlines()
+        elif ir.ir_access_level == AccessLevel.LDC:
+            from core.views.players import people_in_scope
+            player_pool = people_in_scope(ir)
+        else:
+            player_pool = viewable_irs
+        player_count = player_pool.filter(ir_access_level=AccessLevel.PLAYER, status=True).count()
+
         total_member_count = system_count + inactive_count
         retention_ratio = round((system_count / total_member_count) * 100, 2) if total_member_count else 0.0
 
@@ -3197,6 +3209,7 @@ class GetDownlineData(APIView):
             "counts": {
                 "total_viewable_irs": system_count,
                 "active_count": system_count,
+                "player_count": player_count,
                 "inactive_count": inactive_count,
                 "retention_ratio": retention_ratio,
                 "total_downlines": downlines.count(),

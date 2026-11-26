@@ -109,14 +109,14 @@ class InfoPlanUvChainTests(TestCase):
     def test_plan_can_be_created_from_an_info(self):
         info = InfoDetail.objects.create(ir=self.owner, response="A", info_name="Ravi", info_date=self.when)
         r = self.post(f"/api/add_plan_detail/{self.owner.ir_id}/",
-                      [{"plan_name": "Ravi", "info_id": info.id, "plan_date": self.when.isoformat()}])
+                      [{"plan_name": "Ravi", "info_id": info.id, "plan_date": self.when.isoformat(), "presented_by": self.ldc.ir_id}])
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(PlanDetail.objects.get().info_id, info.id)
 
     def test_info_of_another_ir_is_refused(self):
         info = InfoDetail.objects.create(ir=self.other, response="A", info_name="X", info_date=self.when)
         r = self.post(f"/api/add_plan_detail/{self.owner.ir_id}/",
-                      [{"plan_name": "X", "info_id": info.id, "plan_date": self.when.isoformat()}])
+                      [{"plan_name": "X", "info_id": info.id, "plan_date": self.when.isoformat(), "presented_by": self.ldc.ir_id}])
         self.assertEqual(r.status_code, 400)
         self.assertEqual(PlanDetail.objects.count(), 0)
 
@@ -129,7 +129,7 @@ class InfoPlanUvChainTests(TestCase):
         self.assertEqual(info.location, "Hyderabad")
 
         r = self.post(f"/api/add_plan_detail/{self.owner.ir_id}/",
-                      [{"plan_name": "Ravi", "info_id": info.id, "plan_date": self.when.isoformat()}])
+                      [{"plan_name": "Ravi", "info_id": info.id, "plan_date": self.when.isoformat(), "presented_by": self.ldc.ir_id}])
         self.assertEqual(r.status_code, 201, r.content)
         plan = PlanDetail.objects.get()
         self.assertEqual(plan.location, "Hyderabad", "inherited from the info")
@@ -142,7 +142,7 @@ class InfoPlanUvChainTests(TestCase):
 
     def test_plan_without_info_can_carry_its_own_location(self):
         r = self.post(f"/api/add_plan_detail/{self.owner.ir_id}/",
-                      [{"plan_name": "New", "location": "Pune", "plan_date": self.when.isoformat()}])
+                      [{"plan_name": "New", "location": "Pune", "plan_date": self.when.isoformat(), "presented_by": self.ldc.ir_id}])
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(PlanDetail.objects.get().location, "Pune")
 

@@ -162,6 +162,10 @@ class Ir(models.Model):
     weekly_plan_target = models.IntegerField(default=0)
     weekly_uv_target = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     started_date = models.DateField(auto_now_add=True)
+    # When this person was promoted from Player to IR. Empty for anyone who was
+    # never a Player, and for promotions made before this was recorded. It feeds
+    # the "Promoted to IR" tab and the days-to-promote figure there.
+    promoted_at = models.DateTimeField(null=True, blank=True)
     
     # ========== FCM NOTIFICATION FIELD ==========
     fcm_tokens = models.JSONField(default=list, blank=True)  # Store multiple device tokens

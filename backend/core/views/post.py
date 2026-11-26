@@ -852,6 +852,28 @@ class AddPlanDetail(APIView):
                     status=status.HTTP_404_NOT_FOUND
                 )
         
+        # Every plan needs a UL2 (plan taker), and it has to be a real person.
+        # The Add Plan form already insists on one; this is the server holding
+        # the same line so a plan can never be saved without it. Checked for the
+        # whole batch before anything is written.
+        raw = request.data
+        raw_items = raw.get("items", [raw]) if isinstance(raw, dict) else raw
+        wanted_ul2 = {
+            str(item.get("presented_by") or "").strip()
+            for item in raw_items if isinstance(item, dict)
+        }
+        if "" in wanted_ul2:
+            return Response(
+                {"detail": "UL2 (plan taker) is required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        known_ul2 = set(Ir.objects.filter(ir_id__in=wanted_ul2).values_list("ir_id", flat=True))
+        if wanted_ul2 - known_ul2:
+            return Response(
+                {"detail": "UL2 (plan taker) not found"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         with transaction.atomic():
             ir = Ir.objects.select_for_update().get(ir_id=ir_id)
             payload = request.data
@@ -1496,6 +1518,10 @@ class ChangeIRAccessLevel(APIView):
         try:
             # Update access level
             target_ir.ir_access_level = new_access_level
+            if old_access_level == AccessLevel.PLAYER and new_access_level < AccessLevel.PLAYER:
+                # Remember when, so the Players screen can show who was promoted
+                # and how long it took.
+                target_ir.promoted_at = timezone.now()
             target_ir.save()
             
             action = "promoted" if new_access_level < old_access_level else "demoted" if new_access_level > old_access_level else "updated"

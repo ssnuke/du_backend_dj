@@ -103,6 +103,7 @@ class LdcPocketDashboardCacheInvalidationTests(TestCase):
         r = self.client.post(f"/api/add_plan_detail/{self.member.ir_id}/",
                              data=json.dumps({"requester_ir_id": self.member.ir_id,
                                               "plan_name": "Prospect", "status": "closing_pending",
+                                              "presented_by": self.member.ir_id,
                                               "plan_date": self.midweek_iso()}),
                              content_type="application/json")
         self.assertEqual(r.status_code, 201, r.content[:300])

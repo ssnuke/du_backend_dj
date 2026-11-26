@@ -145,6 +145,8 @@ class UpdateIrDetails(APIView):
                         {"detail": "This Player has not sent all their documents yet.", "missing_documents": missing},
                         status=status.HTTP_400_BAD_REQUEST
                     )
+            if ir.ir_access_level == AccessLevel.PLAYER and new_level < AccessLevel.PLAYER:
+                ir.promoted_at = timezone.now()
             ir.ir_access_level = new_level
             updated_fields["ir_access_level"] = ir.ir_access_level
         
