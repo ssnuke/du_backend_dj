@@ -36,6 +36,7 @@ from core.serializers import (
 )
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from collections import Counter
 import pytz
 import logging
@@ -1080,8 +1081,18 @@ class GetTeamAggregatedPlans(APIView):
                 "info_date": p.info.info_date.isoformat() if p.info_id else None,
                 "location": p.location or "",
                 "uv_actual": float(sum((uv.uv_count for uv in p.uv_records.all()), 0)),
+                # The week the plan was shown (Monday-Sunday), and for each
+                # UV the week it was put on the counter (Friday window). They
+                # often differ - shown in week 45, UVs on the counter in
+                # week 47 - and the plan card says so.
+                "week_number": _plan_week_number(p.plan_date),
                 "uv_records": [
-                    {"id": uv.id, "uv_count": float(uv.uv_count), "uv_date": uv.uv_date.isoformat()}
+                    {
+                        "id": uv.id,
+                        "uv_count": float(uv.uv_count),
+                        "uv_date": uv.uv_date.isoformat(),
+                        "week_number": _uv_week_number(uv.uv_date),
+                    }
                     for uv in p.uv_records.all()
                 ],
             })
@@ -1121,6 +1132,20 @@ def _round_bucket(bucket):
 # ---------------------------------------------------
 # MONTHLY PLAN SUMMARY (weekly totals only, no per-IR breakdown)
 # ---------------------------------------------------
+def _plan_week_number(dt):
+    """Sales week (number) a plan falls in, on the Monday-Sunday plan window."""
+    if not dt:
+        return None
+    return get_week_info_monday_to_sunday(now=dt)[0]
+
+
+def _uv_week_number(dt):
+    """Sales week (number) a UV falls in, on the Friday 21:30 window UVs are counted on."""
+    if not dt:
+        return None
+    return get_week_info_friday_to_friday(now=dt)[0]
+
+
 class GetMonthlyPlanSummary(APIView):
     """
     One month of PlanDetail activity, aggregated per week across the

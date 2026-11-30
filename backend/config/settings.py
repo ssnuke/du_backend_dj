@@ -194,6 +194,16 @@ REDIS_CACHE_MAX_CONNECTIONS = int(os.getenv("REDIS_CACHE_MAX_CONNECTIONS", "20")
 # broadcast itself and any other concurrent chat activity in the process.
 CHAT_FANOUT_CONCURRENCY = int(os.getenv("CHAT_FANOUT_CONCURRENCY", "20"))
 
+# A Redis that accepts the TCP connection but never answers (seen 2026-11-29:
+# "SSL handshake is taking longer than 60.0 seconds") used to hold each
+# connection attempt for a full minute. Those attempts sat in the capped pools,
+# the pools filled, and every request then failed with "Too many connections".
+# Short connect/read timeouts make a sick Redis fail fast and free the slot.
+# Only the connect phase is bounded on the channel layer: its receive loop
+# blocks on Redis on purpose, so a read timeout there would break it.
+REDIS_CONNECT_TIMEOUT = float(os.getenv("REDIS_CONNECT_TIMEOUT", "3"))
+REDIS_CACHE_SOCKET_TIMEOUT = float(os.getenv("REDIS_CACHE_SOCKET_TIMEOUT", "3"))
+
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
@@ -201,6 +211,7 @@ CHANNEL_LAYERS = {
             "hosts": [{
                 "address": os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
                 "max_connections": REDIS_CHANNEL_MAX_CONNECTIONS,
+                "socket_connect_timeout": REDIS_CONNECT_TIMEOUT,
             }],
         },
     },
@@ -220,6 +231,11 @@ CACHES = {
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "CONNECTION_POOL_KWARGS": {"max_connections": REDIS_CACHE_MAX_CONNECTIONS},
+            "SOCKET_CONNECT_TIMEOUT": REDIS_CONNECT_TIMEOUT,
+            "SOCKET_TIMEOUT": REDIS_CACHE_SOCKET_TIMEOUT,
+            # The cache is an optimisation: when Redis is down a read should
+            # miss and the view recompute from Postgres, not return a 500.
+            "IGNORE_EXCEPTIONS": os.getenv("REDIS_CACHE_IGNORE_EXCEPTIONS", "1") == "1",
         },
     },
 }

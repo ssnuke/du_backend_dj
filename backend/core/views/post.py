@@ -26,6 +26,7 @@ from core.models import (
     Notification,
 )
 from core.utils.notifications import get_notification_recipients, create_notifications
+from core.utils.location import clean_location
 from core.serializers import (
     IrIdSerializer,
     IrRegisterSerializer,
@@ -198,6 +199,9 @@ class RegisterIR(APIView):
                 error_msg = "Already registered"
                 logging.warning(f"RegisterIR: Validation error for {ir_id}: {error_msg}")
                 errors.append({"index": idx, "ir_id": ir_id, "error": error_msg})
+            _, _, location_error = clean_location(item.get("state"), item.get("city"))
+            if location_error:
+                errors.append({"index": idx, "ir_id": ir_id, "error": location_error})
             # Validate parent exists if provided
             if parent_ir_id and not Ir.objects.filter(ir_id=parent_ir_id).exists():
                 error_msg = f"Parent IR '{parent_ir_id}' not found"
@@ -215,12 +219,15 @@ class RegisterIR(APIView):
                     parent_ir_id = item.get("parent_ir_id")
                     parent_ir = Ir.objects.get(ir_id=parent_ir_id) if parent_ir_id else None
                     
+                    state, city, _ = clean_location(item.get("state"), item.get("city"))
                     ir = Ir(
                         ir_id=item["ir_id"],
                         ir_name=item["ir_name"],
                         ir_email=item["ir_email"],
                         ir_access_level=item.get("ir_access_level", 5),
                         parent_ir=parent_ir,
+                        state=state,
+                        city=city,
                     )
                     ir.set_password(item.get("ir_password", "secret"))
                     ir.save()  # save() auto-calculates hierarchy_path and level

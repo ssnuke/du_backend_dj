@@ -37,6 +37,7 @@ from core.models import (
     TeamMember,
 )
 from core.utils.audio_transcode import SKIP_TRANSCODE_MIMES, transcode_voice_note
+from core.utils.location import clean_location
 
 from datetime import timedelta
 
@@ -1952,6 +1953,29 @@ class IrDisplayNameUpdate(APIView):
         requester.display_name = display_name
         requester.save(update_fields=["display_name"])
         return Response({"display_name": requester.display_name, "chat_name": requester.chat_name})
+
+
+class IrLocationUpdate(APIView):
+    """
+    A person sets or changes where they are from (state, city) for themselves.
+    This is how everyone registered before the field existed fills it in, from
+    Settings. Same trust model as the display name above: the ir_id in the URL
+    is the person being changed, and it is their own record.
+    """
+
+    def patch(self, request, ir_id):
+        person = _get_ir(ir_id)
+        if not person:
+            return Response({"detail": "Invalid IR ID"}, status=status.HTTP_400_BAD_REQUEST)
+
+        state, city, error = clean_location(request.data.get("state"), request.data.get("city"))
+        if error:
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+
+        person.state = state
+        person.city = city
+        person.save(update_fields=["state", "city"])
+        return Response({"state": person.state, "city": person.city})
 
 
 class IrAvatarUpload(APIView):

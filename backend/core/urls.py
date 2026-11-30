@@ -119,6 +119,7 @@ from core.views.chat import (
     ChatRoomPin,
     ChatRoomUnpin,
     IrDisplayNameUpdate,
+    IrLocationUpdate,
     IrAvatarUpload,
     ChatTabsConfigView,
     StickerPackListCreate,
@@ -170,6 +171,13 @@ from core.views.approvals import (
 )
 
 # Pocket views
+from core.views.week_breakdown import GetWeekBreakdown
+from core.views.leadership import (
+    GetLeadershipTracker, SetRankSince, CampList, CampDetail, CampRoster, CampMark,
+)
+from core.views.attendance import (
+    GetAttendanceTeams, GetAttendanceSession, SetAttendance, GetAttendanceReport, GetMyAttendance,
+)
 from core.views.pockets import (
     CreatePocket,
     GetPockets,
@@ -202,6 +210,18 @@ urlpatterns = [
     path("plan_details/<str:ir_id>/", GetPlanDetails.as_view()),
     path("team_plans/<str:ir_id>/", GetTeamAggregatedPlans.as_view()),
     path("monthly_plan_summary/<str:ir_id>/", GetMonthlyPlanSummary.as_view()),
+    path("week_breakdown/<str:ir_id>/", GetWeekBreakdown.as_view()),
+    path("leadership/rank_since/", SetRankSince.as_view()),
+    path("leadership/<str:ir_id>/", GetLeadershipTracker.as_view()),
+    path("camps/", CampList.as_view()),
+    path("camps/<int:camp_id>/", CampDetail.as_view()),
+    path("camps/<int:camp_id>/roster/", CampRoster.as_view()),
+    path("camps/<int:camp_id>/mark/", CampMark.as_view()),
+    path("attendance/teams/<str:ir_id>/", GetAttendanceTeams.as_view()),
+    path("attendance/session/<int:team_id>/", GetAttendanceSession.as_view()),
+    path("attendance/mark/", SetAttendance.as_view()),
+    path("attendance/report/<str:ir_id>/", GetAttendanceReport.as_view()),
+    path("attendance/me/<str:ir_id>/", GetMyAttendance.as_view()),
     path("uv_count/<str:ir_id>/", GetUVCount.as_view()),
     path("targets_dashboard/<str:ir_id>/", GetTargetsDashboard.as_view()),
     path("get_targets/", GetTargets.as_view()),
@@ -352,6 +372,7 @@ urlpatterns = [
     path("gifs/search/", GifSearch.as_view()),
     path("gifs/trending/", GifTrending.as_view()),
     path("ir/<str:ir_id>/display_name/", IrDisplayNameUpdate.as_view()),
+    path("ir/<str:ir_id>/location/", IrLocationUpdate.as_view()),
     path("ir/<str:ir_id>/avatar/", IrAvatarUpload.as_view()),
 
     # ============ LEARN ENDPOINTS ============

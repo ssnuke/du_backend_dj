@@ -1,0 +1,429 @@
+"""
+Attendance: the daily association and the Sunday system, per team.
+
+A leader (LS and above) takes the roll for one of their teams on one day: a
+session per (team, kind, date), and a mark for each person present. Absence is
+not stored: it is the people on that team's roster without a mark, and only for
+sessions that were actually held (a session exists while at least one person is
+marked). That keeps the data small and means nobody is ever "absent" from a
+gathering nobody recorded.
+
+Anyone can read their own calendar of green (came) and red (did not) days.
+
+The ir_id / requester_ir_id convention is the app's usual one: the ID sent is
+who is asking, and what they may see or change is decided here from their role.
+"""
+
+from datetime import date as date_cls, datetime, timedelta
+
+import pytz
+from django.db import transaction
+from django.db.models import Count
+from rest_framework import status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from core.models import (
+    AccessLevel, AttendanceKind, AttendanceMark, AttendanceSession, Ir, Team, TeamMember,
+)
+
+IST = pytz.timezone("Asia/Kolkata")
+KINDS = {k for k, _ in AttendanceKind.choices}
+
+# Report thresholds.
+REGULAR_RATE = 75        # at or above this, someone is a regular
+DRIFTING_MISSES = 3      # this many sessions in a row missed, and they are drifting
+NEW_PERSON_SESSIONS = 3  # fewer eligible sessions than this and there is too little to judge
+
+
+def today_ist():
+    # IST, not the server's UTC date: a gathering at 5 AM IST would otherwise be
+    # filed under yesterday.
+    return datetime.now(IST).date()
+
+
+def last_sunday_on_or_before(day):
+    return day - timedelta(days=(day.weekday() + 1) % 7)
+
+
+# ---------------------------------------------------------------------------
+# who is on a team's roster, and which teams a person belongs to
+# ---------------------------------------------------------------------------
+
+def roster_irs(team):
+    """
+    Active people expected at this team's gatherings: its members, plus Players
+    whose referrer is on the team. Players have no team of their own (they join
+    one on promotion) but the Sunday system is where they come, so they belong to
+    the team of whoever brought them.
+    """
+    member_ids = set(TeamMember.objects.filter(team=team).values_list("ir_id", flat=True))
+    player_ids = set(
+        Ir.objects.filter(ir_access_level=AccessLevel.PLAYER, parent_ir_id__in=member_ids)
+        .values_list("ir_id", flat=True)
+    )
+    return Ir.objects.filter(ir_id__in=member_ids | player_ids, status=True)
+
+
+def team_ids_of(ir):
+    """The mirror of roster_irs: the teams whose gatherings this person is expected at."""
+    ids = set(TeamMember.objects.filter(ir=ir).values_list("team_id", flat=True))
+    if ir.ir_access_level == AccessLevel.PLAYER and ir.parent_ir_id:
+        ids |= set(TeamMember.objects.filter(ir_id=ir.parent_ir_id).values_list("team_id", flat=True))
+    return ids
+
+
+# ---------------------------------------------------------------------------
+# shared checks
+# ---------------------------------------------------------------------------
+
+def _viewer(ir_id):
+    return Ir.objects.filter(ir_id=ir_id).first() if ir_id else None
+
+
+def _error(message, code):
+    return Response({"detail": message}, status=code)
+
+
+def _leader_check(viewer, team=None):
+    """None when the viewer may take / read attendance (for `team`, if given), else a response."""
+    if not viewer:
+        return _error("Requester IR not found", status.HTTP_404_NOT_FOUND)
+    if viewer.ir_access_level > AccessLevel.LS:
+        return _error("Only LS and above can use attendance", status.HTTP_403_FORBIDDEN)
+    if team is not None and not viewer.can_view_team(team):
+        return _error("Not authorized for this team", status.HTTP_403_FORBIDDEN)
+    return None
+
+
+def _parse_session(kind, date_str):
+    """(kind, date, error_response)."""
+    if kind not in KINDS:
+        return None, None, _error("kind must be association or sunday_system", status.HTTP_400_BAD_REQUEST)
+    try:
+        day = date_cls.fromisoformat(date_str)
+    except (TypeError, ValueError):
+        return None, None, _error("date must be YYYY-MM-DD", status.HTTP_400_BAD_REQUEST)
+    if day > today_ist():
+        return None, None, _error("Attendance cannot be taken for a future date", status.HTTP_400_BAD_REQUEST)
+    if kind == AttendanceKind.SUNDAY_SYSTEM and day.weekday() != 6:
+        return None, None, _error("The Sunday system can only be on a Sunday", status.HTTP_400_BAD_REQUEST)
+    return kind, day, None
+
+
+def _person_row(ir, present):
+    return {
+        "ir_id": ir.ir_id, "ir_name": ir.ir_name, "role": ir.ir_access_level,
+        "is_player": ir.ir_access_level == AccessLevel.PLAYER, "present": present,
+    }
+
+
+# ---------------------------------------------------------------------------
+# teams the viewer can take attendance for (+ today's state, for a shortcut)
+# ---------------------------------------------------------------------------
+
+class GetAttendanceTeams(APIView):
+    """GET /api/attendance/teams/<ir_id>/"""
+
+    def get(self, request, ir_id):
+        viewer = _viewer(ir_id)
+        denied = _leader_check(viewer)
+        if denied:
+            return denied
+
+        today = today_ist()
+        teams = list(viewer.get_teams_can_view().distinct().order_by("name"))
+        todays = {
+            (s["team_id"], s["kind"]): s["n"]
+            for s in AttendanceSession.objects.filter(team__in=teams, date=today)
+            .values("team_id", "kind").annotate(n=Count("marks"))
+        }
+
+        def state(team, kind):
+            n = todays.get((team.id, kind))
+            return {"taken": n is not None, "present": n or 0}
+
+        return Response({
+            "today": today.isoformat(),
+            "last_sunday": last_sunday_on_or_before(today).isoformat(),
+            "is_sunday": today.weekday() == 6,
+            "teams": [{
+                "id": t.id, "name": t.name, "member_count": roster_irs(t).count(),
+                "association": state(t, AttendanceKind.ASSOCIATION),
+                "sunday_system": state(t, AttendanceKind.SUNDAY_SYSTEM),
+            } for t in teams],
+        })
+
+
+# ---------------------------------------------------------------------------
+# the roll-call: who is on the team, and who is marked for that day
+# ---------------------------------------------------------------------------
+
+class GetAttendanceSession(APIView):
+    """GET /api/attendance/session/<team_id>/?requester_ir_id=&kind=&date="""
+
+    def get(self, request, team_id):
+        viewer = _viewer(request.GET.get("requester_ir_id"))
+        team = Team.objects.filter(id=team_id).first()
+        if not team:
+            return _error("Team not found", status.HTTP_404_NOT_FOUND)
+        denied = _leader_check(viewer, team)
+        if denied:
+            return denied
+        kind, day, bad = _parse_session(request.GET.get("kind"), request.GET.get("date"))
+        if bad:
+            return bad
+
+        session = AttendanceSession.objects.filter(team=team, kind=kind, date=day).first()
+        present_ids = set(session.marks.values_list("ir_id", flat=True)) if session else set()
+
+        # Someone who had not joined yet is not expected, and not counted absent.
+        roster = list(roster_irs(team).filter(started_date__lte=day))
+        listed = {ir.ir_id for ir in roster}
+        # Anyone already marked stays on the list even if they have since left the
+        # roster (gone inactive, moved team): editing an old day must not lose them.
+        roster += list(Ir.objects.filter(ir_id__in=present_ids - listed))
+
+        people = sorted((_person_row(ir, ir.ir_id in present_ids) for ir in roster),
+                        key=lambda p: p["ir_name"].lower())
+        return Response({
+            "team": {"id": team.id, "name": team.name},
+            "kind": kind, "date": day.isoformat(),
+            "taken": session is not None,
+            "present_count": len(present_ids),
+            "roster_count": len(people),
+            "people": people,
+        })
+
+
+class SetAttendance(APIView):
+    """
+    POST /api/attendance/mark/
+    {requester_ir_id, team_id, kind, date, present, ir_id | ir_ids}
+
+    Sets presence for one person or several at once ("mark everyone"). Idempotent:
+    marking someone already present, or unmarking someone already absent, is fine,
+    so a double tap or a retry cannot do harm. Any past date may be edited.
+    """
+
+    def post(self, request):
+        data = request.data
+        viewer = _viewer(data.get("requester_ir_id"))
+        team = Team.objects.filter(id=data.get("team_id")).first() if data.get("team_id") else None
+        if not team:
+            return _error("Team not found", status.HTTP_404_NOT_FOUND)
+        denied = _leader_check(viewer, team)
+        if denied:
+            return denied
+        kind, day, bad = _parse_session(data.get("kind"), data.get("date"))
+        if bad:
+            return bad
+
+        ids = data.get("ir_ids")
+        if ids is None and data.get("ir_id"):
+            ids = [data.get("ir_id")]
+        if not isinstance(ids, list) or not ids:
+            return _error("ir_id or ir_ids is required", status.HTTP_400_BAD_REQUEST)
+        present = data.get("present")
+        if not isinstance(present, bool):
+            return _error("present must be true or false", status.HTTP_400_BAD_REQUEST)
+        ids = {str(i) for i in ids}
+
+        with transaction.atomic():
+            if present:
+                allowed = set(roster_irs(team).filter(ir_id__in=ids).values_list("ir_id", flat=True))
+                if ids - allowed:
+                    return _error("Someone listed is not on this team's roster", status.HTTP_400_BAD_REQUEST)
+                session, _ = AttendanceSession.objects.get_or_create(
+                    team=team, kind=kind, date=day, defaults={"created_by": viewer},
+                )
+                AttendanceMark.objects.bulk_create(
+                    [AttendanceMark(session=session, ir_id=i, marked_by=viewer) for i in ids],
+                    ignore_conflicts=True,
+                )
+                count = session.marks.count()
+            else:
+                session = AttendanceSession.objects.filter(team=team, kind=kind, date=day).first()
+                if not session:
+                    return Response({"taken": False, "present_count": 0})
+                session.marks.filter(ir_id__in=ids).delete()
+                count = session.marks.count()
+                if count == 0:
+                    # Nobody left: the gathering is no longer recorded as held, so
+                    # an accidental open-and-untick can't turn the whole team red.
+                    session.delete()
+                    return Response({"taken": False, "present_count": 0})
+
+        return Response({"taken": True, "present_count": count})
+
+
+# ---------------------------------------------------------------------------
+# reports: who keeps showing up
+# ---------------------------------------------------------------------------
+
+class GetAttendanceReport(APIView):
+    """
+    GET /api/attendance/report/<ir_id>/?kind=&team_id=&last=
+      with team_id: the last N sessions of that team, and each person's record
+      without:      every team the viewer can see, side by side
+    """
+
+    def get(self, request, ir_id):
+        viewer = _viewer(ir_id)
+        denied = _leader_check(viewer)
+        if denied:
+            return denied
+        kind = request.GET.get("kind")
+        if kind not in KINDS:
+            return _error("kind must be association or sunday_system", status.HTTP_400_BAD_REQUEST)
+        try:
+            last = max(1, min(int(request.GET.get("last") or (14 if kind == AttendanceKind.ASSOCIATION else 8)), 60))
+        except ValueError:
+            return _error("last must be a number", status.HTTP_400_BAD_REQUEST)
+
+        if request.GET.get("team_id"):
+            team = Team.objects.filter(id=request.GET.get("team_id")).first()
+            if not team:
+                return _error("Team not found", status.HTTP_404_NOT_FOUND)
+            denied = _leader_check(viewer, team)
+            if denied:
+                return denied
+            return Response(self._team_report(team, kind, last))
+        return Response(self._overview(viewer, kind, last))
+
+    @staticmethod
+    def _team_report(team, kind, last):
+        sessions = list(
+            AttendanceSession.objects.filter(team=team, kind=kind).annotate(n=Count("marks")).order_by("-date")[:last]
+        )[::-1]  # oldest first, the way a chart reads
+        marks = {}
+        for sid, ir in AttendanceMark.objects.filter(session__in=sessions).values_list("session_id", "ir_id"):
+            marks.setdefault(sid, set()).add(ir)
+
+        roster = list(roster_irs(team))
+        series = [{
+            "date": s.date.isoformat(), "present": s.n,
+            "roster": sum(1 for ir in roster if ir.started_date <= s.date),
+        } for s in sessions]
+
+        people = []
+        for ir in roster:
+            eligible = [s for s in sessions if s.date >= ir.started_date]
+            came = [s for s in eligible if ir.ir_id in marks.get(s.id, ())]
+            held = len(eligible)
+            streak = 0
+            for s in reversed(eligible):  # most recent first
+                if ir.ir_id in marks.get(s.id, ()):
+                    streak += 1
+                else:
+                    break
+            rate = round(100 * len(came) / held) if held else None
+            recent_misses = all(ir.ir_id not in marks.get(s.id, ()) for s in eligible[-DRIFTING_MISSES:])
+            if held < NEW_PERSON_SESSIONS:
+                label = "new"
+            elif held >= DRIFTING_MISSES and recent_misses:
+                label = "drifting"
+            elif rate >= REGULAR_RATE:
+                label = "regular"
+            else:
+                label = "steady"
+            people.append({
+                **_person_row(ir, False),
+                "attended": len(came), "held": held, "rate": rate, "streak": streak,
+                "last_attended": came[-1].date.isoformat() if came else None,
+                "label": label,
+            })
+        people.sort(key=lambda p: (-(p["rate"] if p["rate"] is not None else -1), p["ir_name"].lower()))
+
+        held_rates = [100 * s["present"] / s["roster"] for s in series if s["roster"]]
+        return {
+            "team": {"id": team.id, "name": team.name},
+            "kind": kind,
+            "sessions": series,
+            "summary": {
+                "sessions_held": len(series),
+                "avg_present": round(sum(s["present"] for s in series) / len(series), 1) if series else 0,
+                "avg_rate": round(sum(held_rates) / len(held_rates)) if held_rates else None,
+            },
+            "people": people,
+        }
+
+    @staticmethod
+    def _overview(viewer, kind, last):
+        teams = list(viewer.get_teams_can_view().distinct().order_by("name"))
+        out = []
+        for team in teams:
+            sessions = list(
+                AttendanceSession.objects.filter(team=team, kind=kind).annotate(n=Count("marks")).order_by("-date")[:last]
+            )
+            roster_size = roster_irs(team).count()
+            rates = [100 * s.n / roster_size for s in sessions] if roster_size else []
+            out.append({
+                "id": team.id, "name": team.name, "roster": roster_size,
+                "sessions_held": len(sessions),
+                "avg_present": round(sum(s.n for s in sessions) / len(sessions), 1) if sessions else 0,
+                "avg_rate": round(sum(rates) / len(rates)) if rates else None,
+                "last_date": sessions[0].date.isoformat() if sessions else None,
+                "last_present": sessions[0].n if sessions else None,
+            })
+        return {"kind": kind, "teams": out}
+
+
+# ---------------------------------------------------------------------------
+# one person's own calendar
+# ---------------------------------------------------------------------------
+
+class GetMyAttendance(APIView):
+    """
+    GET /api/attendance/me/<ir_id>/?month=&year=[&requester_ir_id=]
+
+    A month of green (came) and red (did not) days for one person, across every
+    team whose gatherings they are expected at. A day with no recorded gathering
+    has no entry. Open to the person themselves; someone else's calendar follows
+    the usual "can this person view that IR" rule.
+    """
+
+    def get(self, request, ir_id):
+        ir = _viewer(ir_id)
+        if not ir:
+            return _error("IR not found", status.HTTP_404_NOT_FOUND)
+        requester_id = request.GET.get("requester_ir_id")
+        if requester_id and requester_id != ir_id:
+            requester = _viewer(requester_id)
+            if not requester or not requester.can_view_ir(ir):
+                return _error("Not authorized to view this IR", status.HTTP_403_FORBIDDEN)
+
+        today = today_ist()
+        try:
+            year = int(request.GET.get("year") or today.year)
+            month = int(request.GET.get("month") or today.month)
+            first = date_cls(year, month, 1)
+        except ValueError:
+            return _error("Invalid month or year", status.HTTP_400_BAD_REQUEST)
+        nxt = date_cls(year + (month == 12), month % 12 + 1, 1)
+        last = nxt - timedelta(days=1)
+
+        sessions = list(
+            AttendanceSession.objects.filter(team_id__in=team_ids_of(ir), date__gte=first, date__lte=last)
+            .select_related("team").order_by("date", "kind")
+        )
+        present_sessions = set(
+            AttendanceMark.objects.filter(ir=ir, session__in=sessions).values_list("session_id", flat=True)
+        )
+
+        days = []
+        for s in sessions:
+            came = s.id in present_sessions
+            # Before they joined they were not expected, so that is neither green nor red.
+            if not came and s.date < ir.started_date:
+                continue
+            days.append({
+                "date": s.date.isoformat(), "kind": s.kind, "team_id": s.team_id,
+                "team_name": s.team.name, "status": "present" if came else "absent",
+            })
+
+        present = sum(1 for d in days if d["status"] == "present")
+        return Response({
+            "year": year, "month": month, "days": days,
+            "summary": {"present": present, "absent": len(days) - present},
+        })

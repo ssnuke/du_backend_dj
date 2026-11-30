@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.conf import settings
 from core.models import Ir, IrId, AccessLevel, IrPendingRequest
 from core.utils.notifications import create_notifications
+from core.utils.location import clean_location
 from core.serializers import IrPendingRequestSerializer
 
 import logging
@@ -68,6 +69,12 @@ class RequestRegisterIr(APIView):
                 ir_access_level = legacy_level
         ir_password = data.get("ir_password") or "secret"
 
+        # Where the new member is from is optional; they can add it themselves
+        # later from Settings.
+        state, city, location_error = clean_location(data.get("state"), data.get("city"))
+        if location_error:
+            return Response({"detail": location_error}, status=status.HTTP_400_BAD_REQUEST)
+
         if not requester_ir_id:
             return Response({"detail": "requester_ir_id is required"}, status=status.HTTP_400_BAD_REQUEST)
         if not ir_id or not ir_name or not ir_email:
@@ -110,6 +117,8 @@ class RequestRegisterIr(APIView):
                         "ir_email": ir_email,
                         "ir_access_level": ir_access_level,
                         "parent_ir_id": parent_ir_id,
+                        "state": state,
+                        "city": city,
                         # Pre-hashed so no plaintext password is ever stored.
                         "ir_password_hash": make_password(ir_password),
                     },
@@ -233,6 +242,9 @@ class ApproveIrRequest(APIView):
                     ir_email=payload.get("ir_email"),
                     ir_access_level=payload.get("ir_access_level", AccessLevel.PLAYER),
                     parent_ir=parent_ir,
+                    # Requests made before this existed carry neither.
+                    state=payload.get("state") or "",
+                    city=payload.get("city") or "",
                 )
                 # Already hashed at request time — assign directly, don't re-hash.
                 ir.ir_password = payload.get("ir_password_hash")

@@ -166,6 +166,17 @@ class Ir(models.Model):
     # never a Player, and for promotions made before this was recorded. It feeds
     # the "Promoted to IR" tab and the days-to-promote figure there.
     promoted_at = models.DateTimeField(null=True, blank=True)
+    # The day this person reached the rank they hold now. It sets itself whenever
+    # the rank changes (see save() below) and for a new registration, so it
+    # follows every route that promotes someone. Empty for people who were already
+    # leaders before it existed: the Leadership tracker lets an admin fill it in.
+    rank_since = models.DateField(null=True, blank=True)
+    # Where this person is from. Chosen from a state/city list in the app (see
+    # react-web-app/src/data/indiaLocations.js), with free text allowed for
+    # places the list does not have or for people outside India. Optional, and
+    # a person can fill it in later themselves from Settings.
+    state = models.CharField(max_length=60, blank=True, default="")
+    city = models.CharField(max_length=80, blank=True, default="")
     
     # ========== FCM NOTIFICATION FIELD ==========
     fcm_tokens = models.JSONField(default=list, blank=True)  # Store multiple device tokens
@@ -200,6 +211,16 @@ class Ir(models.Model):
     def check_password(self, raw_password):
         return check_password(raw_password, self.ir_password)
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # What the rank was when this row was read, so save() can tell it changed.
+        # Left unset when the rank was not loaded (a deferred / .only() query).
+        instance._loaded_level = (
+            instance.ir_access_level if "ir_access_level" in field_names else None
+        )
+        return instance
+
     def save(self, *args, **kwargs):
         """Auto-update hierarchy path and level when saved"""
         if self.parent_ir:
@@ -208,7 +229,22 @@ class Ir(models.Model):
         else:
             self.hierarchy_path = f"/{self.ir_id}/"
             self.hierarchy_level = 0
+
+        # rank_since: today (IST) when someone is created, and again whenever their
+        # rank changes, whichever route changed it (promotion endpoint, admin edit,
+        # Excel import...). Done here so no route can forget.
+        loaded = getattr(self, "_loaded_level", None)
+        if self._state.adding:
+            if self.rank_since is None:
+                self.rank_since = timezone.now().astimezone(pytz.timezone("Asia/Kolkata")).date()
+        elif loaded is not None and loaded != self.ir_access_level:
+            self.rank_since = timezone.now().astimezone(pytz.timezone("Asia/Kolkata")).date()
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "ir_access_level" in update_fields and "rank_since" not in update_fields:
+            kwargs["update_fields"] = [*update_fields, "rank_since"]
+
         super().save(*args, **kwargs)
+        self._loaded_level = self.ir_access_level
 
     def delete(self, *args, **kwargs):
         """
@@ -1176,6 +1212,77 @@ class UVDetail(models.Model):
         indexes = [
             models.Index(fields=['ir', 'uv_date']),
         ]
+
+
+class Camp(models.Model):
+    """
+    A camp the leadership attended: a PRO camp, an LS camp, an LDC camp or a CTC
+    camp (its `rank`), held on one date. Who went is CampAttendance. The Leadership
+    tracker reads, for each leader, which of the four camps they have been to and
+    when. `name` is an optional label (a city, a theme) to tell two camps of the
+    same kind apart.
+    """
+    RANK_CHOICES = [("pro", "PRO"), ("ls", "LS"), ("ldc", "LDC"), ("ctc", "CTC")]
+    name = models.CharField(max_length=120)
+    rank = models.CharField(max_length=3, choices=RANK_CHOICES, null=True, blank=True)
+    date = models.DateField()
+    created_by = models.ForeignKey(
+        Ir, on_delete=models.SET_NULL, null=True, blank=True, related_name="camps_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-date", "-id"]
+
+
+class CampAttendance(models.Model):
+    """One leader who attended one camp."""
+    camp = models.ForeignKey(Camp, on_delete=models.CASCADE, related_name="attendees")
+    ir = models.ForeignKey(Ir, on_delete=models.CASCADE, related_name="camp_attendance")
+    marked_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("camp", "ir")
+
+
+class AttendanceKind(models.TextChoices):
+    ASSOCIATION = "association", "Daily association"
+    SUNDAY_SYSTEM = "sunday_system", "Sunday system"
+
+
+class AttendanceSession(models.Model):
+    """
+    One gathering of one team: the daily association on a day, or the Sunday
+    system on a Sunday. A session exists only while at least one person is marked
+    present (see core/views/attendance.py), so "a session was held" and "someone
+    came" are the same thing, and nobody is ever counted absent from a gathering
+    that was never recorded. The date is a plain calendar date (IST), not a
+    timestamp, so it cannot slip a day across the UTC boundary.
+    """
+    team = models.ForeignKey(Team, on_delete=models.CASCADE, related_name="attendance_sessions")
+    kind = models.CharField(max_length=20, choices=AttendanceKind.choices)
+    date = models.DateField()
+    created_by = models.ForeignKey(
+        Ir, on_delete=models.SET_NULL, null=True, blank=True, related_name="attendance_sessions_started",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("team", "kind", "date")
+        indexes = [models.Index(fields=["team", "kind", "date"])]
+
+
+class AttendanceMark(models.Model):
+    """One person present at one session. Absence is the lack of a row."""
+    session = models.ForeignKey(AttendanceSession, on_delete=models.CASCADE, related_name="marks")
+    ir = models.ForeignKey(Ir, on_delete=models.CASCADE, related_name="attendance_marks")
+    marked_by = models.ForeignKey(
+        Ir, on_delete=models.SET_NULL, null=True, blank=True, related_name="attendance_marked_by_me",
+    )
+    marked_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("session", "ir")
 
 
 class TeamWeek(models.Model):
