@@ -74,6 +74,31 @@ def team_ids_of(ir):
 
 
 # ---------------------------------------------------------------------------
+# which teams a leader can see attendance for
+# ---------------------------------------------------------------------------
+
+def visible_teams(viewer):
+    """
+    The teams whose attendance this leader may see and take.
+
+    The app's usual team visibility goes by who CREATED a team (or who is on it),
+    which is right for targets and plans but wrong here: an LS takes attendance
+    for their team, and the LDC and CTC above them have to see it whoever happened
+    to create the team record, or it looks as if nothing was marked. So an LDC or CTC
+    also sees any team that has an LS-or-above leader somewhere in their downline.
+    Admin sees everything, and an LS sees the teams they are on, as before.
+    """
+    teams = viewer.get_teams_can_view()
+    ids = set(teams.values_list("id", flat=True))
+    if viewer.ir_access_level in (AccessLevel.CTC, AccessLevel.LDC):
+        leaders = viewer.get_subtree_irs().filter(ir_access_level__lte=AccessLevel.LS)
+        ids |= set(
+            TeamMember.objects.filter(ir__in=leaders).values_list("team_id", flat=True)
+        )
+    return Team.objects.filter(id__in=ids)
+
+
+# ---------------------------------------------------------------------------
 # shared checks
 # ---------------------------------------------------------------------------
 
@@ -91,7 +116,7 @@ def _leader_check(viewer, team=None):
         return _error("Requester IR not found", status.HTTP_404_NOT_FOUND)
     if viewer.ir_access_level > AccessLevel.LS:
         return _error("Only LS and above can use attendance", status.HTTP_403_FORBIDDEN)
-    if team is not None and not viewer.can_view_team(team):
+    if team is not None and not visible_teams(viewer).filter(pk=team.pk).exists():
         return _error("Not authorized for this team", status.HTTP_403_FORBIDDEN)
     return None
 
@@ -132,7 +157,7 @@ class GetAttendanceTeams(APIView):
             return denied
 
         today = today_ist()
-        teams = list(viewer.get_teams_can_view().distinct().order_by("name"))
+        teams = list(visible_teams(viewer).order_by("name"))
         todays = {
             (s["team_id"], s["kind"]): s["n"]
             for s in AttendanceSession.objects.filter(team__in=teams, date=today)
@@ -186,9 +211,16 @@ class GetAttendanceSession(APIView):
 
         people = sorted((_person_row(ir, ir.ir_id in present_ids) for ir in roster),
                         key=lambda p: p["ir_name"].lower())
+
+        # Who last marked someone, and when: so a leader above can see the roll was
+        # taken (and by whom) without having to count the ticks.
+        last = (session.marks.select_related("marked_by").order_by("-marked_at").first()
+                if session else None)
         return Response({
             "team": {"id": team.id, "name": team.name},
             "kind": kind, "date": day.isoformat(),
+            "last_marked_by": last.marked_by.ir_name if last and last.marked_by_id else None,
+            "last_marked_at": last.marked_at.isoformat() if last else None,
             "taken": session is not None,
             "present_count": len(present_ids),
             "roster_count": len(people),
@@ -350,7 +382,7 @@ class GetAttendanceReport(APIView):
 
     @staticmethod
     def _overview(viewer, kind, last):
-        teams = list(viewer.get_teams_can_view().distinct().order_by("name"))
+        teams = list(visible_teams(viewer).order_by("name"))
         out = []
         for team in teams:
             sessions = list(

@@ -263,3 +263,109 @@ class AttendanceTests(TestCase):
         self.assertEqual(r.status_code, 403)
         r = self.client.get(f"/api/attendance/report/{self.asha.ir_id}/", {"kind": "association"})
         self.assertEqual(r.status_code, 403)
+
+
+@override_settings(CACHES=LOCMEM)
+class AttendanceUplineVisibilityTests(TestCase):
+    """
+    Admin > CTC > LDC > LS. The LS takes the roll; the leaders above must see it
+    whoever created the team record (the app's usual team rule goes by creator).
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        def mk(ir_id, name, lvl, parent=None):
+            ir = Ir(ir_id=ir_id, ir_name=name, ir_email=f"{ir_id}@t.t", ir_password="x",
+                    ir_access_level=lvl, status=True, parent_ir=parent)
+            ir.save()
+            Ir.objects.filter(ir_id=ir_id).update(started_date=LONG_AGO)
+            return Ir.objects.get(ir_id=ir_id)
+        cls.admin = mk("UADM", "Admin", AccessLevel.ADMIN)
+        cls.ctc = mk("UCTC", "Ctc", AccessLevel.CTC, cls.admin)
+        cls.ldc = mk("ULDC", "Ldc", AccessLevel.LDC, cls.ctc)
+        cls.ls = mk("ULS", "Sup", AccessLevel.LS, cls.ldc)
+        cls.ir1 = mk("UIR1", "One", AccessLevel.IR, cls.ls)
+        cls.ir2 = mk("UIR2", "Two", AccessLevel.IR, cls.ls)
+        # A different branch: must never see this team.
+        cls.ctc_b = mk("UCTCB", "Ctc B", AccessLevel.CTC, cls.admin)
+        cls.ldc_b = mk("ULDCB", "Ldc B", AccessLevel.LDC, cls.ctc_b)
+
+    def team_by(self, creator, name):
+        team = Team.objects.create(name=name, created_by=creator)
+        for p in (self.ls, self.ir1, self.ir2):
+            TeamMember.objects.create(team=team, ir=p, role=TeamRole.IR)
+        return team
+
+    def ls_marks(self, team):
+        r = post(self.client, "/api/attendance/mark/", {
+            "requester_ir_id": "ULS", "team_id": team.id, "kind": "association",
+            "date": today_ist().isoformat(), "present": True, "ir_ids": ["UIR1"]})
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def sees(self, viewer, team):
+        teams = self.client.get(f"/api/attendance/teams/{viewer}/").json()["teams"]
+        listed = next((t for t in teams if t["id"] == team.id), None)
+        roll = self.client.get(f"/api/attendance/session/{team.id}/", {
+            "requester_ir_id": viewer, "kind": "association", "date": today_ist().isoformat()})
+        return listed, roll
+
+    def test_everyone_above_sees_a_team_the_ldc_created(self):
+        team = self.team_by(self.ldc, "By LDC")
+        self.ls_marks(team)
+        for viewer in ("ULDC", "UCTC", "UADM"):
+            listed, roll = self.sees(viewer, team)
+            self.assertEqual(listed["association"], {"taken": True, "present": 1}, viewer)
+            self.assertEqual(roll.status_code, 200, viewer)
+
+    def test_the_ldc_sees_a_team_the_ctc_created(self):
+        # Before: the creator rule hid this from the LDC although their LS marked it.
+        team = self.team_by(self.ctc, "By CTC")
+        self.ls_marks(team)
+        listed, roll = self.sees("ULDC", team)
+        self.assertEqual(listed["association"], {"taken": True, "present": 1})
+        self.assertEqual(roll.status_code, 200)
+
+    def test_the_ldc_and_ctc_see_a_team_the_admin_created(self):
+        team = self.team_by(self.admin, "By Admin")
+        self.ls_marks(team)
+        for viewer in ("ULDC", "UCTC", "UADM"):
+            listed, roll = self.sees(viewer, team)
+            self.assertEqual(listed["association"], {"taken": True, "present": 1}, viewer)
+            self.assertEqual(roll.status_code, 200, viewer)
+
+    def test_another_branch_still_sees_nothing(self):
+        team = self.team_by(self.admin, "Mine")
+        self.ls_marks(team)
+        for viewer in ("ULDCB", "UCTCB"):
+            listed, roll = self.sees(viewer, team)
+            self.assertIsNone(listed, viewer)
+            self.assertEqual(roll.status_code, 403, viewer)
+
+    def test_a_leader_above_sees_it_in_the_reports_too(self):
+        team = self.team_by(self.admin, "Reported")
+        self.ls_marks(team)
+        body = self.client.get("/api/attendance/report/ULDC/", {"kind": "association"}).json()
+        row = next(t for t in body["teams"] if t["id"] == team.id)
+        self.assertEqual(row["sessions_held"], 1)
+        r = self.client.get("/api/attendance/report/ULDC/", {"kind": "association", "team_id": team.id})
+        self.assertEqual(r.status_code, 200)
+
+    def test_the_roll_says_who_marked_it_and_when(self):
+        team = self.team_by(self.ldc, "Who")
+        self.ls_marks(team)
+        _, roll = self.sees("UCTC", team)
+        body = roll.json()
+        self.assertEqual(body["last_marked_by"], "Sup")
+        self.assertIsNotNone(body["last_marked_at"])
+
+    def test_an_untaken_roll_has_no_marker(self):
+        team = self.team_by(self.ldc, "Nobody yet")
+        _, roll = self.sees("ULDC", team)
+        self.assertIsNone(roll.json()["last_marked_by"])
+
+    def test_an_upline_leader_can_also_take_it(self):
+        team = self.team_by(self.admin, "Upline marks")
+        r = post(self.client, "/api/attendance/mark/", {
+            "requester_ir_id": "ULDC", "team_id": team.id, "kind": "association",
+            "date": today_ist().isoformat(), "present": True, "ir_ids": ["UIR2"]})
+        self.assertEqual(r.status_code, 200, r.content)
