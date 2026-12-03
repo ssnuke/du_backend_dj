@@ -79,6 +79,7 @@ from core.views.delete import (
     DeletePlanDetail,
     DeleteIr,
     AdminBulkDeleteIrs,
+    AdminPurgeIrLeftovers,
     DeleteUVDetail,
 )
 from core.views.notifications import (
@@ -91,6 +92,7 @@ from core.views.notifications import (
     unsubscribe_push,
 )
 from core.views.move_ir import MoveIrToTeam
+from core.views.team_leader import TeamLeaderOptions, IrTeamLeaderUpdate
 from core.views.chat import (
     ChatCandidates,
     ChatMessageDelete,
@@ -177,6 +179,7 @@ from core.views.leadership import (
 )
 from core.views.attendance import (
     GetAttendanceTeams, GetAttendanceSession, SetAttendance, GetAttendanceReport, GetMyAttendance,
+    GetAttendanceOverview,
 )
 from core.views.pockets import (
     CreatePocket,
@@ -218,6 +221,7 @@ urlpatterns = [
     path("camps/<int:camp_id>/roster/", CampRoster.as_view()),
     path("camps/<int:camp_id>/mark/", CampMark.as_view()),
     path("attendance/teams/<str:ir_id>/", GetAttendanceTeams.as_view()),
+    path("attendance/overview/<str:ir_id>/", GetAttendanceOverview.as_view()),
     path("attendance/session/<int:team_id>/", GetAttendanceSession.as_view()),
     path("attendance/mark/", SetAttendance.as_view()),
     path("attendance/report/<str:ir_id>/", GetAttendanceReport.as_view()),
@@ -282,7 +286,10 @@ urlpatterns = [
     path("delete_plan_detail/<int:plan_id>/", DeletePlanDetail.as_view()),
     path("delete_uv_detail/<int:uv_id>/", DeleteUVDetail.as_view()),
     path("delete_ir/<str:ir_id>/", DeleteIr.as_view()),
+    path("team_leaders/", TeamLeaderOptions.as_view()),
+    path("ir/<str:ir_id>/team_leader/", IrTeamLeaderUpdate.as_view()),
     path("admin/delete_irs/", AdminBulkDeleteIrs.as_view()),
+    path("admin/purge_ir_leftovers/", AdminPurgeIrLeftovers.as_view()),
     # ============ PIPELINE STATS ENDPOINTS ============
     path("pipeline_stats/<str:ir_id>/", GetPipelineStats.as_view()),
     path("pipeline_stats/<str:ir_id>/update/", UpdatePipelineStats.as_view()),

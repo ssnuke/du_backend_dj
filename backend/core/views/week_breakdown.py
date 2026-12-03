@@ -20,6 +20,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.utils.team_tag import team_tags, tag_fields
 from core.models import (
     AccessLevel, InfoDetail, Ir, PlanDetail, Pocket, PocketMember, Team, TeamMember, UVDetail,
 )
@@ -256,12 +257,14 @@ class GetWeekBreakdown(APIView):
             teams_by_ir.setdefault(tm.ir_id, {})[tm.team_id] = tm.team.name
 
         newest_join = window_end.date() - timedelta(days=NEW_MEMBER_DAYS)
+        tags = team_tags(people_by_id.keys())
         out = []
         for ir_id, person in people_by_id.items():
             joined = person["joined_on"]
             out.append({
                 "ir_id": ir_id,
                 "ir_name": person["ir_name"],
+                **tag_fields(tags, ir_id),
                 "total": float(person["total"]),
                 "count": len(person["items"]),
                 "joined_on": joined.isoformat() if joined else None,

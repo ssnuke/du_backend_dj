@@ -153,6 +153,16 @@ class Ir(models.Model):
     placement_leg = models.CharField(max_length=1, choices=LEG_CHOICES, null=True, blank=True)
     # ===========================================
 
+    # The LDC whose team this person belongs to. It is a label for the network
+    # to read ("Varsha's team"), set when they are registered and changeable by
+    # LDCs and above afterwards. Like placement it grants nothing: visibility
+    # and permissions still follow the referral tree. People who were registered
+    # before this existed were filled in from whoever registered them (see
+    # migration 0081), which is why it can also hold a CTC.
+    team_leader = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='team_tagged',
+    )
+
     plan_count = models.IntegerField(default=0)
     dr_count = models.IntegerField(default=0)
     info_count = models.IntegerField(default=0)
@@ -235,13 +245,26 @@ class Ir(models.Model):
         # Excel import...). Done here so no route can forget.
         loaded = getattr(self, "_loaded_level", None)
         if self._state.adding:
+            # Whatever route creates someone (Excel import, bulk register...), they
+            # get the closest CTC/LDC above them as their team unless one was given.
+            if self.team_leader_id is None and self.ir_access_level > AccessLevel.LDC and self.parent_ir:
+                self.team_leader = self.nearest_leader_above()
             if self.rank_since is None:
                 self.rank_since = timezone.now().astimezone(pytz.timezone("Asia/Kolkata")).date()
         elif loaded is not None and loaded != self.ir_access_level:
             self.rank_since = timezone.now().astimezone(pytz.timezone("Asia/Kolkata")).date()
+            # CTCs and LDCs lead teams, they do not belong to one: promoting someone
+            # to that level clears their label, and demoting a leader gives them the
+            # closest leader above, as anyone new would get.
+            if self.ir_access_level <= AccessLevel.LDC:
+                self.team_leader = None
+            elif self.team_leader_id is None:
+                self.team_leader = self.nearest_leader_above()
         update_fields = kwargs.get("update_fields")
-        if update_fields is not None and "ir_access_level" in update_fields and "rank_since" not in update_fields:
-            kwargs["update_fields"] = [*update_fields, "rank_since"]
+        if update_fields is not None and "ir_access_level" in update_fields:
+            extra = [f for f in ("rank_since", "team_leader") if f not in update_fields]
+            if extra:
+                kwargs["update_fields"] = [*update_fields, *extra]
 
         super().save(*args, **kwargs)
         self._loaded_level = self.ir_access_level
@@ -265,8 +288,63 @@ class Ir(models.Model):
             # because their paths still contain the deleted IR's id
             self._update_descendant_paths(child)
         
+        # People tagged to this IR's team would lose their tag (SET_NULL); hand
+        # them to the next leader above instead.
+        retag_to = self.nearest_leader_above()
+        Ir.objects.filter(team_leader_id=self.ir_id).update(team_leader=retag_to)
+
+        # Teams this IR belonged to: if they end up with nobody in them and no
+        # creator, they are leftovers and are removed below.
+        member_team_ids = list(
+            set(TeamMember.objects.filter(ir_id=self.ir_id).values_list("team_id", flat=True))
+            | set(Team.objects.filter(created_by_id=self.ir_id).values_list("id", flat=True))
+        )
+        ir_code = self.ir_id
+
         # Now safe to delete this IR
-        super().delete(*args, **kwargs)
+        result = super().delete(*args, **kwargs)
+
+        # Everything that is keyed by the ID *text* (not a foreign key) is not
+        # touched by the cascade, so it is removed here — same transaction.
+        Ir.purge_leftovers(ir_code, member_team_ids)
+        return result
+
+    def nearest_leader_above(self):
+        """The closest CTC or LDC above this IR in the referral tree (None if there is none)."""
+        node, seen = self.parent_ir, set()
+        while node is not None and node.ir_id not in seen:
+            seen.add(node.ir_id)
+            if node.ir_access_level in (AccessLevel.CTC, AccessLevel.LDC):
+                return node
+            node = node.parent_ir
+        return None
+
+    @staticmethod
+    def purge_leftovers(ir_code, team_ids=()):
+        """
+        What Django's cascade can't reach after an IR is deleted:
+          * the registration whitelist row (IrId) — so the ID is no longer
+            registrable and no longer listed;
+          * the REGISTER request(s) for that ID, which hold the name, email and
+            password hash from sign-up;
+          * teams that are now empty AND have no creator.
+        Deliberately kept: DELETE requests (the audit trail of who removed whom)
+        and IrStatusChange rows (the Admin network dashboard's month counts).
+        Returns what was removed, for reporting.
+        """
+        removed = {"ir_id_whitelist": 0, "register_requests": 0, "teams": []}
+        removed["ir_id_whitelist"] = IrId.objects.filter(ir_id=ir_code).delete()[0]
+        removed["register_requests"] = IrPendingRequest.objects.filter(
+            target_ir_code=ir_code, action_type=IrPendingRequest.ActionType.REGISTER,
+        ).delete()[0]
+        for team in Team.objects.filter(id__in=list(team_ids), created_by__isnull=True):
+            if TeamMember.objects.filter(team=team).exists():
+                continue
+            if AttendanceMark.objects.filter(session__team=team).exists():
+                continue  # attendance history is not ours to throw away silently
+            removed["teams"].append({"team_id": team.id, "team_name": team.name})
+            team.delete()
+        return removed
 
     def _update_descendant_paths(self, parent_ir):
         """

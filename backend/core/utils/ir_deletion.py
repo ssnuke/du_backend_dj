@@ -30,7 +30,7 @@ from django.db.models import Sum
 
 from core.models import (
     AccessLevel, ChatMessage, ChatRoom, ChatRoomMember, ChatRoomType, InfoDetail,
-    Ir, PlanDetail, Pocket, PocketMember, Team, TeamMember, UVDetail,
+    Ir, IrId, IrPendingRequest, IrStatusChange, PlanDetail, Pocket, PocketMember, Team, TeamMember, UVDetail,
 )
 
 LINE_RE = re.compile(r"^\s*(?:\d+\s+)?(IM\d+)\s+(.+?)\s*$", re.IGNORECASE)
@@ -143,9 +143,29 @@ def expected_parents(delete_ids):
     return changed, parents
 
 
-def collateral_snapshot(delete_ids):
+def teams_that_must_survive(delete_ids, team_creator_to=None):
+    """
+    Teams that are NOT leftovers of this delete: someone outside the list is in
+    them, or they have a creator outside the list (or one is being assigned).
+    Empty teams whose creator is going are cleaned up by Ir.purge_leftovers.
+    """
+    keep = set(
+        TeamMember.objects.exclude(ir_id__in=delete_ids).values_list("team_id", flat=True)
+    )
+    creator_ok = Team.objects.filter(created_by__isnull=False).exclude(created_by_id__in=delete_ids)
+    keep |= set(creator_ok.values_list("id", flat=True))
+    if team_creator_to:
+        keep |= set(Team.objects.filter(created_by_id__in=delete_ids).values_list("id", flat=True))
+    return keep
+
+
+def collateral_snapshot(delete_ids, team_creator_to=None):
     """Counts of everything that does NOT belong to a deleted IR."""
     return {
+        "ir_id_whitelist": IrId.objects.exclude(ir_id__in=delete_ids).count(),
+        "ir_requests": IrPendingRequest.objects.exclude(target_ir_code__in=delete_ids).count(),
+        "delete_requests": IrPendingRequest.objects.filter(
+            action_type=IrPendingRequest.ActionType.DELETE).count(),
         "irs_surviving": Ir.objects.exclude(ir_id__in=delete_ids).count(),
         "infos": InfoDetail.objects.exclude(ir_id__in=delete_ids).count(),
         "plans": PlanDetail.objects.exclude(ir_id__in=delete_ids).count(),
@@ -153,7 +173,7 @@ def collateral_snapshot(delete_ids):
         "chat_messages": ChatMessage.objects.exclude(sender_id__in=delete_ids).count(),
         "team_memberships": TeamMember.objects.exclude(ir_id__in=delete_ids).count(),
         "pocket_memberships": PocketMember.objects.exclude(ir_id__in=delete_ids).count(),
-        "teams": Team.objects.count(),
+        "teams": Team.objects.filter(id__in=teams_that_must_survive(delete_ids, team_creator_to)).count(),
         "pockets": Pocket.objects.count(),
         "chat_rooms": ChatRoom.objects.count(),
     }
@@ -202,7 +222,7 @@ def execute(resolved, *, commit, quiet=False, team_creator_to=None):
     changed_parents, parents_before = expected_parents(delete_ids)
     expected_after = {i: changed_parents.get(i, p) for i, p in parents_before.items() if i not in delete_ids}
     violations_before = hierarchy_violations()
-    snapshot_before = collateral_snapshot(delete_ids)
+    snapshot_before = collateral_snapshot(delete_ids, team_creator_to)
 
     # Teams created by a deleted IR survive the delete but lose their creator
     # (SET_NULL), and a CTC sees a team through its creator — so a team can
@@ -234,6 +254,14 @@ def execute(resolved, *, commit, quiet=False, team_creator_to=None):
             "removed": _totals(gone),
             "team_totals_after": _totals(member_ids - gone),
         })
+
+    touched_team_ids = set(
+        TeamMember.objects.filter(ir_id__in=delete_ids).values_list("team_id", flat=True)
+    ) | set(Team.objects.filter(created_by_id__in=delete_ids).values_list("id", flat=True))
+    team_names = dict(Team.objects.filter(id__in=touched_team_ids).values_list("id", "name"))
+    whitelist_before = set(IrId.objects.filter(ir_id__in=delete_ids).values_list("ir_id", flat=True))
+    register_requests_before = IrPendingRequest.objects.filter(
+        target_ir_code__in=delete_ids, action_type=IrPendingRequest.ActionType.REGISTER).count()
 
     teams_affected = []
     for team in Team.objects.filter(created_by__in=resolved).order_by("id"):
@@ -267,14 +295,24 @@ def execute(resolved, *, commit, quiet=False, team_creator_to=None):
             {"ir_id": k[0], "problem": k[1], "detail": d}
             for k, d in sorted(violations_after.items()) if k not in violations_before
         ]
-        snapshot_after = collateral_snapshot(delete_ids)
+        snapshot_after = collateral_snapshot(delete_ids, team_creator_to)
         collateral_changes = {
             k: {"before": snapshot_before[k], "after": snapshot_after[k]}
             for k in snapshot_before if snapshot_before[k] != snapshot_after[k]
         }
         still_there = sorted(i for i in delete_ids if i in parents_after)
+        leftovers_still_there = {
+            "ir_id_whitelist": sorted(IrId.objects.filter(ir_id__in=delete_ids).values_list("ir_id", flat=True)),
+            "register_requests": IrPendingRequest.objects.filter(
+                target_ir_code__in=delete_ids, action_type=IrPendingRequest.ActionType.REGISTER).count(),
+        }
+        teams_removed = [
+            {"team_id": t, "team_name": team_names.get(t)}
+            for t in sorted(touched_team_ids) if not Team.objects.filter(id=t).exists()
+        ]
 
-        ok = not (parent_mismatches or new_violations or collateral_changes or still_there)
+        ok = not (parent_mismatches or new_violations or collateral_changes or still_there
+                  or leftovers_still_there["ir_id_whitelist"] or leftovers_still_there["register_requests"])
         if not ok or not commit:
             transaction.set_rollback(True)
 
@@ -296,12 +334,18 @@ def execute(resolved, *, commit, quiet=False, team_creator_to=None):
         "groups_marked_inactive": orphaned_rooms,
         "teams_losing_creator": teams_affected,
         "teams_data_impact": teams_data_impact,
+        "cleaned_up": {
+            "ir_id_whitelist_removed": sorted(whitelist_before),
+            "register_requests_removed": register_requests_before,
+            "empty_teams_removed": teams_removed,
+        },
         "checks": {
             "parent_mismatches": parent_mismatches,
             "new_hierarchy_violations": new_violations,
             "preexisting_hierarchy_violations": len(violations_before),
             "collateral_changes": collateral_changes,
             "deleted_ids_still_present": still_there,
+            "leftovers_still_present": leftovers_still_there,
         },
     }
 
@@ -318,3 +362,58 @@ def run(resolved, *, apply, quiet=False, team_creator_to=None):
     real = execute(resolved, commit=True, quiet=quiet, team_creator_to=team_creator_to)
     real["mode"] = "applied" if real["committed"] else "refused_verification_failed"
     return real
+
+
+# ── cleaning up after IRs that were ALREADY deleted ──────────────────────────
+
+def purge_leftovers_for(ir_ids, *, apply):
+    """
+    For IDs deleted before Ir.delete() cleaned up after itself: remove the
+    whitelist rows and REGISTER requests that still carry them, and any team
+    that is empty and creator-less. Rehearsal unless apply=True.
+
+    Refuses if any ID is still a live IR (that is a delete, not a cleanup).
+    Teams that have no creator but still have people in them are only REPORTED
+    — someone is using them; hand them to an IR instead of deleting.
+    """
+    from core.models import AttendanceMark
+
+    ir_ids = sorted({i.upper() for i in ir_ids})
+    alive = sorted(Ir.objects.filter(ir_id__in=ir_ids).values_list("ir_id", flat=True))
+    if alive:
+        raise CommandError(f"Still registered, not leftovers: {', '.join(alive)}")
+
+    whitelist = list(IrId.objects.filter(ir_id__in=ir_ids).values_list("ir_id", flat=True))
+    register_qs = IrPendingRequest.objects.filter(
+        target_ir_code__in=ir_ids, action_type=IrPendingRequest.ActionType.REGISTER)
+    register = list(register_qs.values("id", "target_ir_code", "target_ir_name", "request_status"))
+
+    empty, in_use = [], []
+    for team in Team.objects.filter(created_by__isnull=True).order_by("id"):
+        n = TeamMember.objects.filter(team=team).count()
+        if n:
+            in_use.append({"team_id": team.id, "team_name": team.name, "members": n})
+        elif AttendanceMark.objects.filter(session__team=team).exists():
+            in_use.append({"team_id": team.id, "team_name": team.name, "members": 0, "note": "has attendance history"})
+        else:
+            empty.append(team)
+
+    report = {
+        "mode": "applied" if apply else "dry_run",
+        "ir_id_whitelist_to_remove": whitelist,
+        "register_requests_to_remove": register,
+        "empty_teams_to_remove": [{"team_id": t.id, "team_name": t.name} for t in empty],
+        "creatorless_teams_with_members_kept": in_use,
+        "kept_on_purpose": {
+            "delete_requests": IrPendingRequest.objects.filter(
+                target_ir_code__in=ir_ids, action_type=IrPendingRequest.ActionType.DELETE).count(),
+            "status_change_rows": IrStatusChange.objects.filter(ir_id_text__in=ir_ids).count(),
+        },
+    }
+    if apply:
+        with transaction.atomic():
+            IrId.objects.filter(ir_id__in=ir_ids).delete()
+            register_qs.delete()
+            for t in empty:
+                t.delete()
+    return report

@@ -177,11 +177,40 @@ class AdminBulkDeleteIrs(APIView):
                 "groups_marked_inactive": result["groups_marked_inactive"],
                 "teams_losing_creator": result["teams_losing_creator"],
                 "teams_data_impact": result["teams_data_impact"],
+                "cleaned_up": result["cleaned_up"],
                 "checks": result["checks"], "deleted": result["deleted"] if result["committed"] else []}
         if not result["ok"]:
             body["detail"] = "Verification failed — nothing was deleted."
             return Response(body, status=status.HTTP_409_CONFLICT)
         return Response(body)
+
+
+class AdminPurgeIrLeftovers(APIView):
+    """
+    Clean up after IRs that were deleted BEFORE deleting also cleaned up the
+    registration whitelist, sign-up requests and empty teams. New deletes do
+    this by themselves.
+
+    POST /api/admin/purge_ir_leftovers/
+    {"requester_ir_id": "<an Admin>", "text": "<the same pasted list>", "apply": false}
+    Rehearsal unless apply=true. Refuses if any listed ID is still a live IR.
+    """
+    def post(self, request):
+        import re
+        from django.core.management.base import CommandError
+        from core.utils import ir_deletion as d
+
+        data = request.data if isinstance(request.data, dict) else {}
+        requester = Ir.objects.filter(ir_id=data.get("requester_ir_id")).first() if data.get("requester_ir_id") else None
+        if not requester or requester.ir_access_level != AccessLevel.ADMIN:
+            return Response({"detail": "Not authorized. Admin only."}, status=status.HTTP_403_FORBIDDEN)
+        ids = re.findall(r"IM\d+", str(data.get("text") or ""), re.IGNORECASE)
+        if not ids:
+            return Response({"detail": "No IR IDs found in text"}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            return Response(d.purge_leftovers_for(ids, apply=bool(data.get("apply"))))
+        except CommandError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 # ---------------------------------------------------

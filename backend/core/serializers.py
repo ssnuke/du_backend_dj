@@ -8,9 +8,16 @@ class IrIdSerializer(serializers.ModelSerializer):
 
 
 class IrSerializer(serializers.ModelSerializer):
+    # Name of the LDC whose team this person is in (see Ir.team_leader). Callers
+    # that serialise many people select_related("team_leader") to keep it one query.
+    team_leader_name = serializers.SerializerMethodField()
+
     class Meta:
         model = Ir
         exclude = ["ir_password"]
+
+    def get_team_leader_name(self, obj):
+        return obj.team_leader.ir_name if obj.team_leader_id else None
 
 
 class IrRegisterSerializer(serializers.ModelSerializer):
@@ -197,6 +204,7 @@ class IrPendingRequestSerializer(serializers.ModelSerializer):
     ir_name = serializers.SerializerMethodField()
     ir_email = serializers.SerializerMethodField()
     ir_access_level = serializers.SerializerMethodField()
+    team_leader_name = serializers.SerializerMethodField()
 
     class Meta:
         model = IrPendingRequest
@@ -204,7 +212,7 @@ class IrPendingRequestSerializer(serializers.ModelSerializer):
             'id', 'action_type', 'request_status',
             'requested_by_id', 'requested_by_name',
             'target_ir_code', 'target_ir_name', 'referred_ir_id',
-            'ir_name', 'ir_email', 'ir_access_level',
+            'ir_name', 'ir_email', 'ir_access_level', 'team_leader_name',
             'reviewed_by_id', 'reviewed_by_name', 'reviewed_at', 'rejection_reason',
             'created_at',
         ]
@@ -213,6 +221,11 @@ class IrPendingRequestSerializer(serializers.ModelSerializer):
         # For REGISTER requests, the requested name lives in payload (never
         # yet an Ir row); target_ir_name already covers DELETE requests.
         return (obj.payload or {}).get('ir_name') if obj.action_type == IrPendingRequest.ActionType.REGISTER else obj.target_ir_name
+
+    def get_team_leader_name(self, obj):
+        # The team chosen at registration (the request is the only place it lives until approval).
+        code = (obj.payload or {}).get('team_leader_ir_id') if obj.action_type == IrPendingRequest.ActionType.REGISTER else None
+        return Ir.objects.filter(ir_id=code).values_list('ir_name', flat=True).first() if code else None
 
     def get_ir_email(self, obj):
         return (obj.payload or {}).get('ir_email') if obj.action_type == IrPendingRequest.ActionType.REGISTER else None

@@ -1458,6 +1458,17 @@ class ChangeIRAccessLevel(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
+        # Optional: the day the new rank really began, for someone promoted a while
+        # ago and only recorded now. Defaults to today (what a rank change sets).
+        effective_on = None
+        if request.data.get("effective_on"):
+            from django.utils.dateparse import parse_date
+            effective_on = parse_date(str(request.data.get("effective_on")))
+            if effective_on is None:
+                return Response({"detail": "effective_on must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+            if effective_on > timezone.now().astimezone(IST).date():
+                return Response({"detail": "effective_on cannot be in the future"}, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             # Get acting IR
             acting_ir = Ir.objects.get(ir_id=acting_ir_id)
@@ -1530,6 +1541,10 @@ class ChangeIRAccessLevel(APIView):
                 # and how long it took.
                 target_ir.promoted_at = timezone.now()
             target_ir.save()
+            if effective_on and new_access_level != old_access_level:
+                # save() stamped today; replace it with the date given.
+                Ir.objects.filter(pk=target_ir.pk).update(rank_since=effective_on)
+                target_ir.rank_since = effective_on
             
             action = "promoted" if new_access_level < old_access_level else "demoted" if new_access_level > old_access_level else "updated"
             

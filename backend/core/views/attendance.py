@@ -23,6 +23,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.utils.team_tag import team_tags, tag_fields
 from core.models import (
     AccessLevel, AttendanceKind, AttendanceMark, AttendanceSession, Ir, Team, TeamMember,
 )
@@ -211,6 +212,9 @@ class GetAttendanceSession(APIView):
 
         people = sorted((_person_row(ir, ir.ir_id in present_ids) for ir in roster),
                         key=lambda p: p["ir_name"].lower())
+        tags = team_tags(p["ir_id"] for p in people)
+        for p in people:
+            p.update(tag_fields(tags, p["ir_id"]))
 
         # Who last marked someone, and when: so a leader above can see the roll was
         # taken (and by whom) without having to count the ticks.
@@ -366,6 +370,9 @@ class GetAttendanceReport(APIView):
                 "label": label,
             })
         people.sort(key=lambda p: (-(p["rate"] if p["rate"] is not None else -1), p["ir_name"].lower()))
+        tags = team_tags(p["ir_id"] for p in people)
+        for p in people:
+            p.update(tag_fields(tags, p["ir_id"]))
 
         held_rates = [100 * s["present"] / s["roster"] for s in series if s["roster"]]
         return {
@@ -458,4 +465,124 @@ class GetMyAttendance(APIView):
         return Response({
             "year": year, "month": month, "days": days,
             "summary": {"present": present, "absent": len(days) - present},
+        })
+
+
+# ---------------------------------------------------------------------------
+# admin overview: LDC by LDC
+# ---------------------------------------------------------------------------
+
+class GetAttendanceOverview(APIView):
+    """
+    GET /api/attendance/overview/<admin_ir_id>/?kind=&date=
+
+    The whole organisation's attendance for one gathering on one day, grouped by
+    vertical: every person expected at that day's recorded gatherings is filed under
+    the LDC above them, and within that under their LS, with "X of Y attended" at
+    each level and the names of those who did not come.
+
+    "Expected" follows the same principle as everywhere else: only teams that
+    actually recorded a gathering that day count. A team that did not take attendance
+    adds nobody to the denominator, so its people are not marked absent from a
+    gathering nobody recorded. An LDC with nobody expected simply reports "not taken".
+
+    Admin only, checked here.
+    """
+
+    def get(self, request, ir_id):
+        admin = _viewer(ir_id)
+        if not admin:
+            return _error("Requester IR not found", status.HTTP_404_NOT_FOUND)
+        if admin.ir_access_level != AccessLevel.ADMIN:
+            return _error("Only an admin can see the LDC overview", status.HTTP_403_FORBIDDEN)
+        kind, day, bad = _parse_session(request.GET.get("kind"), request.GET.get("date"))
+        if bad:
+            return bad
+
+        sessions = list(AttendanceSession.objects.filter(kind=kind, date=day))
+        present_ids = set(
+            AttendanceMark.objects.filter(session__in=sessions).values_list("ir_id", flat=True)
+        )
+        expected_ids = set(present_ids)
+        for team in Team.objects.filter(id__in={s.team_id for s in sessions}):
+            expected_ids |= set(
+                roster_irs(team).filter(started_date__lte=day).values_list("ir_id", flat=True)
+            )
+
+        # Everyone who could be an LDC or LS above somebody, by id.
+        leaders = {
+            ir.ir_id: ir
+            for ir in Ir.objects.filter(ir_access_level__in=[AccessLevel.LDC, AccessLevel.LS])
+        }
+        people = Ir.objects.filter(ir_id__in=expected_ids)
+
+        def placement(ir):
+            """(ldc_id or None, ls_id or None): the LDC above this person and the LS under that LDC."""
+            if ir.ir_access_level == AccessLevel.LDC:
+                return ir.ir_id, None
+            chain = [part for part in ir.hierarchy_path.split("/") if part][:-1]  # root ... parent
+            ldc_pos = next(
+                (i for i in range(len(chain) - 1, -1, -1)
+                 if chain[i] in leaders and leaders[chain[i]].ir_access_level == AccessLevel.LDC),
+                None,
+            )
+            ldc = chain[ldc_pos] if ldc_pos is not None else None
+            if ir.ir_access_level == AccessLevel.LS:
+                return ldc, ir.ir_id
+            below = chain[ldc_pos + 1:] if ldc_pos is not None else chain
+            ls = next((c for c in reversed(below)
+                       if c in leaders and leaders[c].ir_access_level == AccessLevel.LS), None)
+            return ldc, ls
+
+        # vertical key -> leader key -> [expected people]
+        grid = {}
+        for ir in people:
+            ldc, ls = placement(ir)
+            grid.setdefault(ldc, {}).setdefault(ls, []).append(ir)
+
+        def rate(present, expected):
+            return round(100 * present / expected) if expected else None
+
+        tags = team_tags(ir.ir_id for ir in people)
+
+        def leader_block(ls_id, members):
+            present = [m for m in members if m.ir_id in present_ids]
+            absent = sorted((m for m in members if m.ir_id not in present_ids), key=lambda m: m.ir_name.lower())
+            return {
+                "ls": {"ir_id": ls_id, "ir_name": leaders[ls_id].ir_name} if ls_id else None,
+                "present": len(present), "expected": len(members), "rate": rate(len(present), len(members)),
+                "absent": [{"ir_id": m.ir_id, "ir_name": m.ir_name, **tag_fields(tags, m.ir_id)} for m in absent],
+            }
+
+        def vertical_block(ldc_id, by_ls):
+            blocks = [leader_block(ls, members) for ls, members in by_ls.items()]
+            # The LDC's own people (no LS between) first, then each LS by name.
+            blocks.sort(key=lambda b: (b["ls"] is not None, (b["ls"] or {}).get("ir_name", "").lower()))
+            present = sum(b["present"] for b in blocks)
+            expected = sum(b["expected"] for b in blocks)
+            ldc = leaders.get(ldc_id)
+            return {
+                "ldc": {"ir_id": ldc.ir_id, "ir_name": ldc.ir_name, "active": ldc.status} if ldc else None,
+                "present": present, "expected": expected, "rate": rate(present, expected), "leaders": blocks,
+            }
+
+        verticals = [vertical_block(ldc, grid.get(ldc, {})) for ldc in grid if ldc is not None]
+        # Every active LDC is listed, so one whose teams recorded nothing shows as such.
+        listed = {v["ldc"]["ir_id"] for v in verticals}
+        for ldc in leaders.values():
+            if ldc.ir_access_level == AccessLevel.LDC and ldc.status and ldc.ir_id not in listed:
+                verticals.append(vertical_block(ldc.ir_id, {}))
+        # Recorded verticals first (best rate first), the ones with nothing recorded after, by name.
+        verticals.sort(key=lambda v: (v["expected"] == 0, -(v["rate"] or 0), v["ldc"]["ir_name"].lower()))
+
+        unassigned = vertical_block(None, grid[None]) if None in grid else None
+        total_present = len(present_ids & expected_ids)
+        return Response({
+            "kind": kind,
+            "date": day.isoformat(),
+            "teams_recorded": len(sessions),
+            "total": {"present": total_present, "expected": len(expected_ids),
+                      "rate": rate(total_present, len(expected_ids))},
+            "verticals": verticals,
+            "unassigned": unassigned,
         })

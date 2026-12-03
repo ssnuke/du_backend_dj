@@ -10,6 +10,7 @@ from django.conf import settings
 from core.models import Ir, IrId, AccessLevel, IrPendingRequest
 from core.utils.notifications import create_notifications
 from core.utils.location import clean_location
+from core.utils.team_tag import clean_team_leader, default_team_leader
 from core.serializers import IrPendingRequestSerializer
 
 import logging
@@ -45,6 +46,15 @@ def _notify_admins(request_obj, title, message):
 # ---------------------------------------------------
 # REQUEST: REGISTER NEW IR (creates a pending request, no Ir row yet)
 # ---------------------------------------------------
+def _team_leader_at_approval(payload, requested_by, parent_ir):
+    """The team chosen when the request was made. If that LDC has since gone
+    inactive or been deleted, fall back to the default rather than block the approval."""
+    leader, error = clean_team_leader(payload.get("team_leader_ir_id"))
+    if leader is None or error:
+        leader = default_team_leader(requested_by, parent_ir)
+    return leader
+
+
 class RequestRegisterIr(APIView):
     def post(self, request):
         data = request.data
@@ -99,6 +109,15 @@ class RequestRegisterIr(APIView):
         if parent_ir_id and not Ir.objects.filter(ir_id=parent_ir_id).exists():
             return Response({"detail": f"Referrer IR '{parent_ir_id}' not found"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Which LDC's team the new member belongs to. The app sends it from a
+        # dropdown; an older app version sends nothing, and then it is the
+        # registering LDC/CTC (or the closest one above the referrer).
+        team_leader, team_error = clean_team_leader(data.get("team_leader_ir_id"))
+        if team_error:
+            return Response({"detail": team_error}, status=status.HTTP_400_BAD_REQUEST)
+        if team_leader is None:
+            team_leader = default_team_leader(requester, Ir.objects.filter(ir_id=parent_ir_id).first() if parent_ir_id else None)
+
         try:
             with transaction.atomic():
                 # Whitelist the ID now (idempotent) so approval-time validation
@@ -119,6 +138,7 @@ class RequestRegisterIr(APIView):
                         "parent_ir_id": parent_ir_id,
                         "state": state,
                         "city": city,
+                        "team_leader_ir_id": team_leader.ir_id if team_leader else None,
                         # Pre-hashed so no plaintext password is ever stored.
                         "ir_password_hash": make_password(ir_password),
                     },
@@ -245,6 +265,7 @@ class ApproveIrRequest(APIView):
                     # Requests made before this existed carry neither.
                     state=payload.get("state") or "",
                     city=payload.get("city") or "",
+                    team_leader=_team_leader_at_approval(payload, pending.requested_by, parent_ir),
                 )
                 # Already hashed at request time — assign directly, don't re-hash.
                 ir.ir_password = payload.get("ir_password_hash")

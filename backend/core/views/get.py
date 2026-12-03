@@ -7,6 +7,9 @@ from django.utils.dateparse import parse_date
 from django.shortcuts import get_object_or_404
 from django.core.cache import cache
 
+from core.utils.team_tag import team_tags, tag_fields
+from core.promotion_docs import DOCUMENTS
+from core.models import PromotionDocument
 from core.models import (
     inactive_reason_text,
     IrId,
@@ -171,7 +174,7 @@ class GetAllRegisteredIR(APIView):
             try:
                 requester = Ir.objects.get(ir_id=requester_ir_id)
                 # Use role-based viewable IRs
-                irs = requester.get_viewable_irs().select_related('parent_ir')
+                irs = requester.get_viewable_irs().select_related('parent_ir', 'team_leader')
             except Ir.DoesNotExist:
                 return Response(
                     {"detail": "Requester IR not found"},
@@ -179,7 +182,7 @@ class GetAllRegisteredIR(APIView):
                 )
         else:
             # No filter - return all (backward compatible)
-            irs = Ir.objects.select_related('parent_ir').all()
+            irs = Ir.objects.select_related('parent_ir', 'team_leader').all()
 
         irs = list(apply_optional_pagination(irs, request))
         data = IrSerializer(irs, many=True).data
@@ -676,7 +679,7 @@ class GetTeamMembers(APIView):
                 week_number, year, info_week_start, info_week_end = get_week_info_friday_to_friday()
                 _, _, plan_week_start, plan_week_end = get_week_info_monday_to_sunday()
 
-            members = list(TeamMember.objects.filter(team_id=team_id, ir__status=True).select_related("ir"))
+            members = list(TeamMember.objects.filter(team_id=team_id, ir__status=True).select_related("ir", "ir__team_leader"))
 
             # Map team roles to access level numbers (matching AccessLevel class)
             # Admin=1, CTC=2, LDC=3, LS=4, GC=5, IR=6
@@ -728,6 +731,8 @@ class GetTeamMembers(APIView):
                 result.append({
                     **TeamMemberSerializer(member).data,
                     "ir_name": ir.ir_name,
+                    "team_leader_id": ir.team_leader_id,
+                    "team_leader_name": ir.team_leader.ir_name if ir.team_leader_id else None,
                     "role_num": role_map.get(member.role, 6),  # Team role (deprecated, use ir_access_level)
                     "ir_access_level": ir.ir_access_level,  # Actual access level from IR model
                     "weekly_info_target": ir_target.ir_weekly_info_target if ir_target else ir.weekly_info_target,
@@ -1569,10 +1574,12 @@ def build_group_week_block(ir, week_number, year, week_start, week_end,
                 pocket_id_by_ir[mid] = pid
 
     members = []
+    member_tags = team_tags(member_ids)
     for m in Ir.objects.filter(ir_id__in=member_ids).only("ir_id", "ir_name"):
         members.append({
             "ir_id": m.ir_id,
             "ir_name": m.ir_name,
+            **tag_fields(member_tags, m.ir_id),
             "is_head": m.ir_id in head_ids,
             "is_self": m.ir_id == ir.ir_id,
             "pocket_name": pocket_name_by_ir.get(m.ir_id),
@@ -2301,6 +2308,11 @@ class GetLdcPocketDashboard(APIView):
             }
         all_member_ids = set(ir_id for ids in pocket_to_members.values() for ir_id in ids)
         all_member_ids |= set(m for ids in team_to_members.values() for m in ids)
+        # "Belongs to X's team" label on every member row.
+        _tags = team_tags(all_member_ids)
+        for _meta in (member_meta, team_member_meta):
+            for (_, _mid), _row in _meta.items():
+                _row.update(tag_fields(_tags, _mid))
 
         info_rows = list(
             InfoDetail.objects.filter(
@@ -3294,6 +3306,9 @@ def get_status_manageable_irs(requester):
     return requester.get_all_downlines().exclude(ir_id=requester.ir_id)
 
 
+PEOPLE_FILTERS = ("all", "players", "inactive", "chat", "docs")
+
+
 class GetIrsForStatusManagement(APIView):
     """
     IRs the requester may activate/deactivate, with their current status, for
@@ -3326,15 +3341,44 @@ class GetIrsForStatusManagement(APIView):
         if search:
             queryset = queryset.filter(Q(ir_name__icontains=search) | Q(ir_id__icontains=search))
 
+        # The People list's chips. "docs" is Players still missing a promotion document.
+        view = (request.GET.get("filter") or "all").strip()
+        if view not in PEOPLE_FILTERS:
+            return Response({"detail": f"filter must be one of {', '.join(PEOPLE_FILTERS)}"}, status=status.HTTP_400_BAD_REQUEST)
+        if view == "players":
+            queryset = queryset.filter(ir_access_level=AccessLevel.PLAYER, status=True)
+        elif view == "inactive":
+            queryset = queryset.filter(status=False)
+        elif view == "chat":
+            queryset = queryset.filter(status=True, chat_only=True)
+        elif view == "docs":
+            complete = (
+                PromotionDocument.objects.values("ir_id").annotate(n=Count("kind", distinct=True))
+                .filter(n__gte=len(DOCUMENTS)).values_list("ir_id", flat=True)
+            )
+            queryset = queryset.filter(ir_access_level=AccessLevel.PLAYER, status=True).exclude(ir_id__in=list(complete))
+
         queryset = queryset.order_by("ir_name")
         total = queryset.count()
         page = queryset[offset:offset + limit].values(
             "ir_id", "ir_name", "ir_access_level", "status", "chat_only",
-            "inactive_reason", "inactive_reason_note",
+            "inactive_reason", "inactive_reason_note", "promoted_at",
         )
         results = list(page)
+        tags = team_tags(row["ir_id"] for row in results)
+        # How many of the promotion documents a Player has sent (one query for the page).
+        sent = {}
+        for ir_id_, kind in PromotionDocument.objects.filter(
+            ir_id__in=[r["ir_id"] for r in results if r["ir_access_level"] == AccessLevel.PLAYER]
+        ).values_list("ir_id", "kind"):
+            sent.setdefault(ir_id_, set()).add(kind)
         for row in results:
             row["inactive_reason_label"] = inactive_reason_text(row["inactive_reason"], row["inactive_reason_note"])
+            row.update(tag_fields(tags, row["ir_id"]))
+            row["promoted_at"] = row["promoted_at"].isoformat() if row["promoted_at"] else None
+            if row["ir_access_level"] == AccessLevel.PLAYER:
+                row["documents_sent"] = len(sent.get(row["ir_id"], ()))
+                row["documents_total"] = len(DOCUMENTS)
 
         return Response({
             "results": results,

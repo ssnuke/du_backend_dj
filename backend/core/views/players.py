@@ -21,6 +21,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.utils.team_tag import team_tags, tag_fields
 from core.models import AccessLevel, Ir, IrPendingRequest, PromotionDocument
 from core.promotion_docs import DOCUMENTS
 
@@ -102,12 +103,15 @@ class PromotablePlayers(APIView):
 
         today = timezone.localdate()
 
+        tags = team_tags(p.ir_id for p in page)
+
         def row(p):
             days = max(0, (today - p.started_date).days)
             item = {
                 "ir_id": p.ir_id,
                 "ir_name": p.ir_name,
                 "ir_access_level": p.ir_access_level,
+                **tag_fields(tags, p.ir_id),
                 "referrer_name": p.parent_ir.ir_name if p.parent_ir_id else None,
                 "registered_on": p.started_date.isoformat(),
                 "documents": [
