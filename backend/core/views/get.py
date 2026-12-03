@@ -137,7 +137,9 @@ class GetSingleIR(APIView):
         if requester_ir_id:
             try:
                 requester = Ir.objects.get(ir_id=requester_ir_id)
-                if not requester.can_view_ir(ir):
+                # An LDC may also open a Player they promote (one they registered, who can
+                # sit in another branch), so the person sheet works for everyone on their list.
+                if not (requester.can_view_ir(ir) or requester.can_promote_player(ir)):
                     return Response(
                         {"detail": "Not authorized to view this IR"},
                         status=status.HTTP_403_FORBIDDEN
@@ -3306,7 +3308,10 @@ def get_status_manageable_irs(requester):
     return requester.get_all_downlines().exclude(ir_id=requester.ir_id)
 
 
-PEOPLE_FILTERS = ("all", "players", "inactive", "chat", "docs")
+# The People list's views. "players" / "promoted" use the Players scope (Players belong
+# to no team, so the team-based scope would miss them for an LDC); the docs views and
+# the rest use the usual scope. "docs" is the older name for docs_incomplete.
+PEOPLE_FILTERS = ("all", "players", "promoted", "docs_complete", "docs_incomplete", "docs", "inactive", "chat")
 
 
 class GetIrsForStatusManagement(APIView):
@@ -3336,54 +3341,108 @@ class GetIrsForStatusManagement(APIView):
         except (TypeError, ValueError):
             return Response({"detail": "Invalid limit/offset"}, status=status.HTTP_400_BAD_REQUEST)
 
-        queryset = get_status_manageable_irs(requester)
+        from core.views.players import people_in_scope, PLAYER_PROMOTION_DEADLINE_DAYS
+
+        view = (request.GET.get("filter") or "all").strip()
+        if view not in PEOPLE_FILTERS:
+            return Response({"detail": f"filter must be one of {', '.join(PEOPLE_FILTERS)}"}, status=status.HTTP_400_BAD_REQUEST)
+        if view == "docs":
+            view = "docs_incomplete"
+
+        from django.utils import timezone as dj_timezone   # get.py's own `timezone` is pytz's
+        today = dj_timezone.localdate()
+        full_docs = set(
+            PromotionDocument.objects.values("ir_id").annotate(n=Count("kind", distinct=True))
+            .filter(n__gte=len(DOCUMENTS)).values_list("ir_id", flat=True)
+        )
+
+        def docs_scope():
+            """Active people whose documents can be chased: the usual scope plus the Players they
+            promote, never Admin/CTC (they send none)."""
+            usual = get_status_manageable_irs(requester)
+            players = people_in_scope(requester).filter(ir_access_level=AccessLevel.PLAYER)
+            return Ir.objects.filter(Q(pk__in=usual.values("pk")) | Q(pk__in=players.values("pk"))).filter(
+                status=True,
+            ).exclude(ir_access_level__in=(AccessLevel.ADMIN, AccessLevel.CTC)).exclude(ir_id=requester.ir_id)
+
+        order = ("ir_name",)
+        if view == "players":
+            queryset = people_in_scope(requester).filter(ir_access_level=AccessLevel.PLAYER, status=True)
+            order = ("started_date", "ir_name")          # longest-waiting first
+        elif view == "promoted":
+            queryset = people_in_scope(requester).filter(promoted_at__isnull=False).exclude(ir_access_level=AccessLevel.PLAYER)
+            order = ("-promoted_at",)
+        elif view in ("docs_complete", "docs_incomplete"):
+            queryset = docs_scope()
+            queryset = queryset.filter(ir_id__in=full_docs) if view == "docs_complete" else queryset.exclude(ir_id__in=full_docs)
+        else:
+            queryset = get_status_manageable_irs(requester)
+            if view == "inactive":
+                queryset = queryset.filter(status=False)
+            elif view == "chat":
+                queryset = queryset.filter(status=True, chat_only=True)
 
         if search:
             queryset = queryset.filter(Q(ir_name__icontains=search) | Q(ir_id__icontains=search))
 
-        # The People list's chips. "docs" is Players still missing a promotion document.
-        view = (request.GET.get("filter") or "all").strip()
-        if view not in PEOPLE_FILTERS:
-            return Response({"detail": f"filter must be one of {', '.join(PEOPLE_FILTERS)}"}, status=status.HTTP_400_BAD_REQUEST)
-        if view == "players":
-            queryset = queryset.filter(ir_access_level=AccessLevel.PLAYER, status=True)
-        elif view == "inactive":
-            queryset = queryset.filter(status=False)
-        elif view == "chat":
-            queryset = queryset.filter(status=True, chat_only=True)
-        elif view == "docs":
-            complete = (
-                PromotionDocument.objects.values("ir_id").annotate(n=Count("kind", distinct=True))
-                .filter(n__gte=len(DOCUMENTS)).values_list("ir_id", flat=True)
-            )
-            queryset = queryset.filter(ir_access_level=AccessLevel.PLAYER, status=True).exclude(ir_id__in=list(complete))
-
-        queryset = queryset.order_by("ir_name")
+        queryset = queryset.order_by(*order)
         total = queryset.count()
         page = queryset[offset:offset + limit].values(
             "ir_id", "ir_name", "ir_access_level", "status", "chat_only",
-            "inactive_reason", "inactive_reason_note", "promoted_at",
+            "inactive_reason", "inactive_reason_note", "promoted_at", "started_date",
         )
         results = list(page)
         tags = team_tags(row["ir_id"] for row in results)
-        # How many of the promotion documents a Player has sent (one query for the page).
+        # Which promotion documents each person has sent (one query for the page).
+        want_docs = view.startswith("docs") or view == "players"
         sent = {}
         for ir_id_, kind in PromotionDocument.objects.filter(
-            ir_id__in=[r["ir_id"] for r in results if r["ir_access_level"] == AccessLevel.PLAYER]
+            ir_id__in=[r["ir_id"] for r in results if want_docs or r["ir_access_level"] == AccessLevel.PLAYER]
         ).values_list("ir_id", "kind"):
             sent.setdefault(ir_id_, set()).add(kind)
         for row in results:
             row["inactive_reason_label"] = inactive_reason_text(row["inactive_reason"], row["inactive_reason_note"])
             row.update(tag_fields(tags, row["ir_id"]))
-            row["promoted_at"] = row["promoted_at"].isoformat() if row["promoted_at"] else None
-            if row["ir_access_level"] == AccessLevel.PLAYER:
-                row["documents_sent"] = len(sent.get(row["ir_id"], ()))
+            promoted_at = row["promoted_at"]
+            row["promoted_at"] = promoted_at.isoformat() if promoted_at else None
+            started = row.pop("started_date")
+            row["registered_on"] = started.isoformat() if started else None
+            if want_docs or row["ir_access_level"] == AccessLevel.PLAYER:
+                have = sent.get(row["ir_id"], set())
+                row["documents_sent"] = len(have)
                 row["documents_total"] = len(DOCUMENTS)
+                row["documents_missing"] = [d["label"] for d in DOCUMENTS if d["kind"] not in have]
+            if view == "players" and started:
+                days = max(0, (today - started).days)
+                row["days_since_registration"] = days
+                row["overdue"] = days > PLAYER_PROMOTION_DEADLINE_DAYS
+                row["days_overdue"] = max(0, days - PLAYER_PROMOTION_DEADLINE_DAYS)
+            if view == "promoted" and started and promoted_at:
+                took = max(0, (promoted_at.date() - started).days)
+                row["days_to_promote"] = took
+                row["promoted_in_time"] = took <= PLAYER_PROMOTION_DEADLINE_DAYS
+
+        # Numbers for the sub-tabs of whichever family is open: both halves are shown whichever is selected.
+        counts = None
+        if view in ("players", "promoted"):
+            scope = people_in_scope(requester)
+            waiting = scope.filter(ir_access_level=AccessLevel.PLAYER, status=True)
+            counts = {
+                "players": waiting.count(),
+                "overdue": waiting.filter(started_date__lt=today - timedelta(days=PLAYER_PROMOTION_DEADLINE_DAYS)).count(),
+                "promoted": scope.filter(promoted_at__isnull=False).exclude(ir_access_level=AccessLevel.PLAYER).count(),
+            }
+        elif view in ("docs_complete", "docs_incomplete"):
+            everyone = docs_scope()
+            done = everyone.filter(ir_id__in=full_docs).count()
+            counts = {"docs_complete": done, "docs_incomplete": everyone.count() - done}
 
         return Response({
             "results": results,
             "total": total,
             "has_more": offset + limit < total,
+            "counts": counts,
+            "deadline_days": PLAYER_PROMOTION_DEADLINE_DAYS,
         })
 
 
