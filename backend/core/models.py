@@ -1294,15 +1294,15 @@ class UVDetail(models.Model):
 
 class Camp(models.Model):
     """
-    A camp the leadership attended: a PRO camp, an LS camp, an LDC camp or a CTC
-    camp (its `rank`), held on one date. Who went is CampAttendance. The Leadership
+    A camp the leadership attended: an AITP camp (for every leader), a PRO camp,
+    an LS camp, an LDC camp or a CTC camp (its `rank`), held on one date. Who went is CampAttendance. The Leadership
     tracker reads, for each leader, which of the four camps they have been to and
     when. `name` is an optional label (a city, a theme) to tell two camps of the
     same kind apart.
     """
-    RANK_CHOICES = [("pro", "PRO"), ("ls", "LS"), ("ldc", "LDC"), ("ctc", "CTC")]
+    RANK_CHOICES = [("aitp", "AITP"), ("pro", "PRO"), ("ls", "LS"), ("ldc", "LDC"), ("ctc", "CTC")]
     name = models.CharField(max_length=120)
-    rank = models.CharField(max_length=3, choices=RANK_CHOICES, null=True, blank=True)
+    rank = models.CharField(max_length=4, choices=RANK_CHOICES, null=True, blank=True)
     date = models.DateField()
     created_by = models.ForeignKey(
         Ir, on_delete=models.SET_NULL, null=True, blank=True, related_name="camps_created",

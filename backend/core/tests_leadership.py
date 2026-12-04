@@ -227,10 +227,10 @@ class LeadershipTrackerTests(TestCase):
         self.assertEqual(sam["camps_by_rank"]["pro"]["name"], "New PRO")
         self.assertEqual(sam["camps_attended"], 2)
 
-    def test_a_person_with_no_camps_has_all_four_empty(self):
+    def test_a_person_with_no_camps_has_every_camp_empty(self):
         groups = {g["ctc"]["ir_id"]: g for g in self.tracker().json()["groups"]}
         self.assertEqual(groups["CTC2"]["ldc"][0]["camps_by_rank"],
-                         {"pro": None, "ls": None, "ldc": None, "ctc": None})
+                         {"aitp": None, "pro": None, "ls": None, "ldc": None, "ctc": None})
 
     def test_only_an_admin_can_touch_camps(self):
         self.assertEqual(post(self.client, "/api/camps/", {"requester_ir_id": "CTC1", "name": "X", "date": "2026-10-10"}).status_code, 403)
@@ -363,3 +363,13 @@ class LeadershipTrackerTests(TestCase):
         d = self.client.delete(f"/api/leadership/camp_dates/?requester_ir_id=ADM&ir_id=LS1&camp_id={cid}")
         self.assertEqual(d.status_code, 200)
         self.assertEqual(d.json()["camps"]["pro"], [])
+
+    def test_aitp_is_a_camp_every_leader_can_have(self):
+        for who in ("PRO1", "LS1", "LDC1", "CTC1"):
+            self.assertEqual(self.add_date(who, "aitp", "2024-01-15", viewer="ADM").status_code, 200, who)
+        self.assertEqual(self.add_date("LS1", "aitp", "2024-06-01", viewer="LDC1").status_code, 200)
+        pro = next(p for g in self.tracker().json()["groups"] for p in g["pro"] if p["ir_id"] == "PRO1")
+        self.assertEqual(pro["camps_by_rank"]["aitp"]["date"], "2024-01-15")
+        self.assertEqual(list(pro["camps_by_rank"]), ["aitp", "pro", "ls", "ldc", "ctc"])
+        r = post(self.client, "/api/camps/", {"requester_ir_id": "ADM", "rank": "aitp", "date": "2024-03-03", "name": "AITP Mumbai"})
+        self.assertEqual(r.status_code, 201, r.content)

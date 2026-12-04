@@ -29,9 +29,9 @@ RANKS = {
 }
 RANK_KEYS = list(RANKS.values())
 NAME_MAX = 120
-# The four camps, by the rank they are for.
-CAMP_RANKS = ("pro", "ls", "ldc", "ctc")
-CAMP_LABEL = {"pro": "PRO", "ls": "LS", "ldc": "LDC", "ctc": "CTC"}
+# The camps: AITP (every leader goes) and one for each rank.
+CAMP_RANKS = ("aitp", "pro", "ls", "ldc", "ctc")
+CAMP_LABEL = {"aitp": "AITP", "pro": "PRO", "ls": "LS", "ldc": "LDC", "ctc": "CTC"}
 
 
 def _admin(ir_id):
@@ -204,7 +204,7 @@ def _camp_row(camp, attendees=None):
 
 def _clean_rank(value):
     if value not in CAMP_RANKS:
-        return None, _bad("Choose which camp it is: PRO, LS, LDC or CTC")
+        return None, _bad("Choose which camp it is: AITP, PRO, LS, LDC or CTC")
     return value, None
 
 
