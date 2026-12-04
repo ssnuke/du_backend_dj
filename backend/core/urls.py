@@ -175,7 +175,7 @@ from core.views.approvals import (
 # Pocket views
 from core.views.week_breakdown import GetWeekBreakdown
 from core.views.leadership import (
-    GetLeadershipTracker, SetRankSince, CampList, CampDetail, CampRoster, CampMark,
+    GetLeadershipTracker, SetRankSince, CampList, CampDetail, CampRoster, CampMark, LeaderCampDates,
 )
 from core.views.attendance import (
     GetAttendanceTeams, GetAttendanceSession, SetAttendance, GetAttendanceReport, GetMyAttendance,
@@ -215,6 +215,7 @@ urlpatterns = [
     path("monthly_plan_summary/<str:ir_id>/", GetMonthlyPlanSummary.as_view()),
     path("week_breakdown/<str:ir_id>/", GetWeekBreakdown.as_view()),
     path("leadership/rank_since/", SetRankSince.as_view()),
+    path("leadership/camp_dates/", LeaderCampDates.as_view()),
     path("leadership/<str:ir_id>/", GetLeadershipTracker.as_view()),
     path("camps/", CampList.as_view()),
     path("camps/<int:camp_id>/", CampDetail.as_view()),

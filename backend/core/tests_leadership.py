@@ -298,3 +298,50 @@ class LeadershipTrackerTests(TestCase):
     def test_the_week_numbers_are_there(self):
         groups = {g["ctc"]["ir_id"]: g for g in self.tracker().json()["groups"]}
         self.assertEqual(groups["CTC1"]["ldc"][0]["week"], {"info": 0, "plan": 0, "uv": 0})
+
+    # --- adding a leader's old camp dates from their card ---
+
+    def add_date(self, ir_id, rank, day, viewer="ADM"):
+        return post(self.client, "/api/leadership/camp_dates/",
+                    {"requester_ir_id": viewer, "ir_id": ir_id, "rank": rank, "date": day})
+
+    def test_old_camp_dates_can_be_added_and_all_are_kept(self):
+        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10").status_code, 200)
+        r = self.add_date("LS1", "pro", "2025-05-05")
+        self.assertEqual([c["date"] for c in r.json()["camps"]["pro"]], ["2025-05-05", "2024-02-10"])
+        sam = next(p for g in self.tracker().json()["groups"] for p in g["ls"] if p["ir_id"] == "LS1")
+        self.assertEqual(sam["camps_by_rank"]["pro"]["date"], "2025-05-05")          # the latest still leads
+        self.assertEqual(len(sam["camp_history"]["pro"]), 2)
+        self.assertEqual(sam["camps_attended"], 2)
+
+    def test_two_leaders_at_the_same_camp_share_one_camp(self):
+        from core.models import Camp
+        self.add_date("LS1", "ls", "2024-02-10")
+        self.add_date("LDC1", "ls", "2024-02-10")
+        self.assertEqual(Camp.objects.filter(rank="ls", date="2024-02-10").count(), 1)
+        self.add_date("LS1", "ls", "2024-02-10")     # repeating changes nothing
+        self.assertEqual(Camp.objects.get(rank="ls").attendees.count(), 2)
+
+    def test_it_uses_a_camp_that_already_exists_that_day(self):
+        cid = self.make_camp("Mumbai", "2024-02-10")
+        self.client.patch(f"/api/camps/{cid}/", data=json.dumps({"requester_ir_id": "ADM", "rank": "pro"}),
+                          content_type="application/json")
+        self.add_date("LS1", "pro", "2024-02-10")
+        from core.models import Camp
+        self.assertEqual(Camp.objects.count(), 1)
+
+    def test_a_date_in_the_future_or_a_bad_one_is_refused(self):
+        self.assertEqual(self.add_date("LS1", "pro", "2999-01-01").status_code, 400)
+        self.assertEqual(self.add_date("LS1", "pro", "soon").status_code, 400)
+        self.assertEqual(self.add_date("LS1", "boss", "2024-02-10").status_code, 400)
+
+    def test_only_an_admin_adds_and_only_to_a_leader(self):
+        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="CTC1").status_code, 403)
+        self.assertEqual(self.add_date("IR1", "pro", "2024-02-10").status_code, 404)
+
+    def test_a_date_can_be_taken_off(self):
+        r = self.add_date("LS1", "pro", "2024-02-10")
+        cid = r.json()["camps"]["pro"][0]["id"]
+        d = self.client.delete(f"/api/leadership/camp_dates/?requester_ir_id=ADM&ir_id=LS1&camp_id={cid}")
+        self.assertEqual(d.status_code, 200)
+        self.assertEqual(d.json()["camps"]["pro"], [])

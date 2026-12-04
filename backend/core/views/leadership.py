@@ -82,7 +82,7 @@ class GetLeadershipTracker(APIView):
 
         # Last camp attended + how many, per leader. Camps are few, so walk them
         # oldest to newest and let the latest overwrite.
-        last_camp, camp_count, camps_by_rank = {}, {}, {}
+        last_camp, camp_count, camps_by_rank, camp_history = {}, {}, {}, {}
         for att in (CampAttendance.objects.filter(ir_id__in=by_id)
                     .select_related("camp").order_by("camp__date", "camp_id")):
             camp = att.camp
@@ -92,6 +92,8 @@ class GetLeadershipTracker(APIView):
             if camp.rank:
                 # Latest of each kind wins: the PRO camp they most recently went to.
                 camps_by_rank.setdefault(att.ir_id, {})[camp.rank] = row
+                # Every one they went to, so older dates can be seen and added.
+                camp_history.setdefault(att.ir_id, {}).setdefault(camp.rank, []).append(row)
 
         # How each is doing this week, in the numbers the rest of the app uses.
         week_number, year, _, _ = get_week_info_friday_to_friday()
@@ -116,6 +118,8 @@ class GetLeadershipTracker(APIView):
                 "camps_attended": camp_count.get(ir.ir_id, 0),
                 # Which of the four camps they have been to and when (None = not yet).
                 "camps_by_rank": {k: camps_by_rank.get(ir.ir_id, {}).get(k) for k in CAMP_RANKS},
+                # All of them per kind, newest first (the rows above are oldest first).
+                "camp_history": {k: list(reversed(camp_history.get(ir.ir_id, {}).get(k, []))) for k in CAMP_RANKS},
                 "week": {"info": infos.get(ir.ir_id, 0), "plan": plans.get(ir.ir_id, 0),
                          "uv": round(uvs.get(ir.ir_id, 0), 2)},
             }
@@ -336,3 +340,64 @@ class CampMark(APIView):
         else:
             camp.attendees.filter(ir_id__in=ids).delete()
         return Response({"attendees": camp.attendees.count()})
+
+
+def _history(ir_id):
+    """{rank: [camp rows, newest first]} for one leader."""
+    out = {k: [] for k in CAMP_RANKS}
+    for att in (CampAttendance.objects.filter(ir_id=ir_id, camp__rank__in=CAMP_RANKS)
+                .select_related("camp").order_by("-camp__date", "-camp_id")):
+        out[att.camp.rank].append(
+            {"id": att.camp.id, "name": att.camp.name, "rank": att.camp.rank, "date": att.camp.date.isoformat()})
+    return out
+
+
+class LeaderCampDates(APIView):
+    """
+    One leader's camp dates, straight from their card (so old camps can be filled in
+    without creating each camp in the Camps list first).
+
+    POST   /api/leadership/camp_dates/  {requester_ir_id, ir_id, rank, date}
+           They went to the <rank> camp held on <date>: the camp of that kind on that
+           day is used, or made if there is none. Safe to repeat.
+    DELETE /api/leadership/camp_dates/?requester_ir_id=&ir_id=&camp_id=
+           They did not go to that camp after all. The camp itself stays.
+    """
+
+    def post(self, request):
+        _, denied = _admin(request.data.get("requester_ir_id"))
+        if denied:
+            return denied
+        leader = _leaders().filter(ir_id=request.data.get("ir_id") or "").first()
+        if not leader:
+            return _bad("Only a CTC, LDC, LS or PRO can have camps", status.HTTP_404_NOT_FOUND)
+        rank, error = _clean_rank(request.data.get("rank"))
+        if error:
+            return error
+        day, error = _parse_date(request.data.get("date"))
+        if error:
+            return error
+        if day > today_ist():
+            return _bad("A camp they have been to cannot be in the future")
+
+        camp = Camp.objects.filter(rank=rank, date=day).order_by("id").first()
+        if camp is None:
+            camp = Camp.objects.create(
+                name=f"{CAMP_LABEL[rank]} camp", rank=rank, date=day,
+                created_by=Ir.objects.filter(ir_id=request.data.get("requester_ir_id")).first())
+        CampAttendance.objects.get_or_create(camp=camp, ir=leader)
+        return Response({"camps": _history(leader.ir_id)})
+
+    def delete(self, request):
+        _, denied = _admin(request.GET.get("requester_ir_id"))
+        if denied:
+            return denied
+        leader = _leaders().filter(ir_id=request.GET.get("ir_id") or "").first()
+        if not leader:
+            return _bad("Leader not found", status.HTTP_404_NOT_FOUND)
+        try:
+            camp_id = int(request.GET.get("camp_id"))
+        except (TypeError, ValueError):
+            return _bad("camp_id is required")
+        CampAttendance.objects.filter(ir=leader, camp_id=camp_id).delete()
+        return Response({"camps": _history(leader.ir_id)})
