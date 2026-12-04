@@ -57,13 +57,18 @@ def roster_irs(team):
     whose referrer is on the team. Players have no team of their own (they join
     one on promotion) but the Sunday system is where they come, so they belong to
     the team of whoever brought them.
+
+    Inactive people and people limited to Chat only are not expected: they are not
+    taking part, so listing them would only add absentees. Someone who was already
+    marked present on a day stays on that day's roll (see GetAttendanceSession), so
+    switching a person off never rewrites a past day.
     """
     member_ids = set(TeamMember.objects.filter(team=team).values_list("ir_id", flat=True))
     player_ids = set(
         Ir.objects.filter(ir_access_level=AccessLevel.PLAYER, parent_ir_id__in=member_ids)
         .values_list("ir_id", flat=True)
     )
-    return Ir.objects.filter(ir_id__in=member_ids | player_ids, status=True)
+    return Ir.objects.filter(ir_id__in=member_ids | player_ids, status=True, chat_only=False)
 
 
 def team_ids_of(ir):

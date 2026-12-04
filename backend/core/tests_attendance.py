@@ -77,6 +77,35 @@ class AttendanceTests(TestCase):
         ids = {p["ir_id"] for p in self.roll(day=earlier).json()["people"]}
         self.assertNotIn("TRAVI", ids)
 
+    def test_chat_only_people_are_not_on_the_roster_or_the_count(self):
+        Ir.objects.filter(ir_id="TRAVI").update(chat_only=True)
+        data = self.roll().json()
+        self.assertNotIn("TRAVI", {p["ir_id"] for p in data["people"]})
+        self.assertEqual(data["roster_count"], 4)
+        teams = self.client.get(f"/api/attendance/teams/{self.ls.ir_id}/").json()["teams"]
+        self.assertEqual(next(t for t in teams if t["id"] == self.team.id)["member_count"], 4)
+
+    def test_chat_only_people_cannot_be_marked(self):
+        Ir.objects.filter(ir_id="TRAVI").update(chat_only=True)
+        self.assertEqual(self.mark(self.ls, "TRAVI").status_code, 400)
+
+    def test_chat_only_people_are_left_out_of_the_report(self):
+        self.mark(self.ls, ["TASHA", "TRAVI"], day=today_ist() - timedelta(days=1))
+        Ir.objects.filter(ir_id="TRAVI").update(chat_only=True)
+        r = self.client.get(f"/api/attendance/report/{self.ls.ir_id}/", {"team_id": self.team.id, "kind": "association"})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertNotIn("TRAVI", {p["ir_id"] for p in r.json()["people"]})
+
+    def test_someone_marked_before_they_were_switched_off_stays_on_that_day(self):
+        # A past day is a record, not a plan: who came then is still shown.
+        day = today_ist() - timedelta(days=2)
+        self.mark(self.ls, "TRAVI", day=day)
+        Ir.objects.filter(ir_id="TRAVI").update(chat_only=True)
+        rows = {p["ir_id"]: p for p in self.roll(day=day).json()["people"]}
+        self.assertTrue(rows["TRAVI"]["present"])
+        # ...and is not expected on another day they were not marked.
+        self.assertNotIn("TRAVI", {p["ir_id"] for p in self.roll(day=today_ist() - timedelta(days=3)).json()["people"]})
+
     def test_inactive_people_are_not_on_the_roster(self):
         Ir.objects.filter(ir_id="TRAVI").update(status=False)
         self.assertNotIn("TRAVI", {p["ir_id"] for p in self.roll().json()["people"]})
@@ -448,6 +477,16 @@ class AttendanceOverviewTests(TestCase):
         self.assertEqual((ldcs["ORAS"]["present"], ldcs["ORAS"]["expected"], ldcs["ORAS"]["rate"]), (4, 4, 100))
         self.assertEqual(body["total"], {"present": 8, "expected": 11, "rate": 73})
         self.assertEqual(body["teams_recorded"], 2)
+
+    def test_inactive_and_chat_only_people_are_not_counted_as_absent(self):
+        Ir.objects.filter(ir_id="OB1").update(status=False)
+        Ir.objects.filter(ir_id="ODIR").update(chat_only=True)
+        self.take(self.team_v, ["OVAR", "OLSA", "OA1", "OA2"])
+        v = self.by_ldc(self.overview().json())["OVAR"]
+        self.assertEqual((v["present"], v["expected"]), (4, 5))          # 7 on the team, minus those two
+        absent = {a["ir_id"] for block in v["leaders"] for a in block["absent"]}
+        self.assertNotIn("OB1", absent)
+        self.assertNotIn("ODIR", absent)
 
     def test_the_best_rate_comes_first_and_untaken_ldcs_last(self):
         self.take(self.team_v, ["OVAR"])
