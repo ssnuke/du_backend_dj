@@ -336,7 +336,10 @@ class LeadershipTrackerTests(TestCase):
         self.assertEqual(self.add_date("LS1", "boss", "2024-02-10").status_code, 400)
 
     def test_only_a_leader_is_listed_and_only_ldc_and_above_add(self):
-        self.assertEqual(self.add_date("IR1", "pro", "2024-02-10").status_code, 404)
+        self.assertEqual(self.add_date("IR1", "pro", "2024-02-10").status_code, 400)   # an IR only has AITP
+        Ir(ir_id="PLY", ir_name="Player", ir_email="p@t.t", ir_password="x",
+           ir_access_level=AccessLevel.PLAYER, status=True, parent_ir=self.ls1).save()
+        self.assertEqual(self.add_date("PLY", "aitp", "2024-02-10").status_code, 404)  # a Player has none
         self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="LS1").status_code, 403)
         self.assertEqual(self.add_date("PRO1", "pro", "2024-02-10", viewer="PRO1").status_code, 403)
 
@@ -373,3 +376,38 @@ class LeadershipTrackerTests(TestCase):
         self.assertEqual(list(pro["camps_by_rank"]), ["aitp", "pro", "ls", "ldc", "ctc"])
         r = post(self.client, "/api/camps/", {"requester_ir_id": "ADM", "rank": "aitp", "date": "2024-03-03", "name": "AITP Mumbai"})
         self.assertEqual(r.status_code, 201, r.content)
+
+    # --- AITP: an IR who has been to an AITP camp ---
+
+    def aitps(self):
+        return [p for g in self.tracker().json()["groups"] for p in g["aitp"]]
+
+    def test_an_ir_becomes_an_aitp_with_their_first_aitp_camp(self):
+        self.assertEqual(self.aitps(), [])
+        self.assertEqual(self.add_date("IR1", "aitp", "2024-05-01").status_code, 200)
+        self.add_date("IR1", "aitp", "2024-01-01")
+        [p] = self.aitps()
+        self.assertEqual((p["ir_id"], p["rank"]), ("IR1", "aitp"))
+        self.assertEqual(p["rank_since"], "2024-01-01")                 # their first AITP camp
+        self.assertEqual(p["reports_to"]["ir_id"], "LS1")
+        self.assertEqual(self.tracker().json()["counts"]["aitp"], {"total": 1, "active": 1})
+
+    def test_an_aitp_who_is_promoted_is_listed_as_their_new_rank(self):
+        self.add_date("IR1", "aitp", "2024-05-01")
+        Ir.objects.filter(ir_id="IR1").update(ir_access_level=AccessLevel.GC)
+        self.assertEqual(self.aitps(), [])
+        pro = next(p for g in self.tracker().json()["groups"] for p in g["pro"] if p["ir_id"] == "IR1")
+        self.assertEqual(pro["camps_by_rank"]["aitp"]["date"], "2024-05-01")
+
+    def test_taking_the_last_aitp_date_off_makes_them_a_plain_ir_again(self):
+        r = self.add_date("IR1", "aitp", "2024-05-01")
+        cid = r.json()["camps"]["aitp"][0]["id"]
+        self.client.delete(f"/api/leadership/camp_dates/?requester_ir_id=ADM&ir_id=IR1&camp_id={cid}")
+        self.assertEqual(self.aitps(), [])
+
+    def test_an_ldc_can_make_an_ir_in_their_team_an_aitp_but_not_another_teams(self):
+        self.assertEqual(self.add_date("IR1", "aitp", "2024-05-01", viewer="LDC1").status_code, 200)
+        other = Ir(ir_id="IR2", ir_name="Other", ir_email="o@t.t", ir_password="x",
+                   ir_access_level=AccessLevel.IR, status=True, parent_ir=self.pro2)
+        other.save()
+        self.assertEqual(self.add_date("IR2", "aitp", "2024-05-01", viewer="LDC1").status_code, 403)

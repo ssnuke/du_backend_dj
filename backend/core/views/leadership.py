@@ -16,6 +16,8 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from django.db.models import Q
+
 from core.models import AccessLevel, Camp, CampAttendance, Ir
 from core.utils.dates import get_week_info_friday_to_friday
 from core.views.attendance import today_ist
@@ -27,7 +29,11 @@ RANKS = {
     AccessLevel.LS: "ls",
     AccessLevel.GC: "pro",
 }
-RANK_KEYS = list(RANKS.values())
+# AITP sits between IR and PRO. It is not a rank in the app (those people stay IR): an IR
+# is an AITP once they have been to an AITP camp, which is how the tracker knows.
+AITP = "aitp"
+RANK_KEYS = list(RANKS.values()) + [AITP]
+UNDER_CTC = ("ldc", "ls", "pro", AITP)
 NAME_MAX = 120
 # The camps: AITP (every leader goes) and one for each rank.
 CAMP_RANKS = ("aitp", "pro", "ls", "ldc", "ctc")
@@ -57,7 +63,18 @@ def _parse_date(value):
 
 
 def _leaders():
-    return Ir.objects.filter(ir_access_level__in=list(RANKS)).select_related("parent_ir")
+    """CTCs, LDCs, LSs and PROs, plus the IRs who have been to an AITP camp (the AITPs)."""
+    return (
+        Ir.objects.filter(
+            Q(ir_access_level__in=list(RANKS))
+            | Q(ir_access_level=AccessLevel.IR, camp_attendance__camp__rank=AITP)
+        ).distinct().select_related("parent_ir")
+    )
+
+
+def _rank_key(ir):
+    """'ctc' / 'ldc' / 'ls' / 'pro', or 'aitp' for an IR the tracker lists."""
+    return RANKS.get(ir.ir_access_level, AITP)
 
 
 def _tally(people):
@@ -82,13 +99,15 @@ class GetLeadershipTracker(APIView):
 
         # Last camp attended + how many, per leader. Camps are few, so walk them
         # oldest to newest and let the latest overwrite.
-        last_camp, camp_count, camps_by_rank, camp_history = {}, {}, {}, {}
+        last_camp, camp_count, camps_by_rank, camp_history, aitp_first = {}, {}, {}, {}, {}
         for att in (CampAttendance.objects.filter(ir_id__in=by_id)
                     .select_related("camp").order_by("camp__date", "camp_id")):
             camp = att.camp
             row = {"id": camp.id, "name": camp.name, "rank": camp.rank, "date": camp.date.isoformat()}
             last_camp[att.ir_id] = row
             camp_count[att.ir_id] = camp_count.get(att.ir_id, 0) + 1
+            if camp.rank == AITP:
+                aitp_first.setdefault(att.ir_id, camp.date.isoformat())   # oldest first, so the first one wins
             if camp.rank:
                 # Latest of each kind wins: the PRO camp they most recently went to.
                 camps_by_rank.setdefault(att.ir_id, {})[camp.rank] = row
@@ -110,9 +129,11 @@ class GetLeadershipTracker(APIView):
             return {
                 "ir_id": ir.ir_id,
                 "ir_name": ir.ir_name,
-                "rank": RANKS[ir.ir_access_level],
+                "rank": _rank_key(ir),
                 "active": ir.status,
-                "rank_since": ir.rank_since.isoformat() if ir.rank_since else None,
+                # An AITP's "since" is their first AITP camp; the others have the date set on the card.
+                "rank_since": (aitp_first.get(ir.ir_id) if _rank_key(ir) == AITP
+                               else (ir.rank_since.isoformat() if ir.rank_since else None)),
                 "reports_to": {"ir_id": above[0].ir_id, "ir_name": above[0].ir_name} if above else None,
                 "last_camp": last_camp.get(ir.ir_id),
                 "camps_attended": camp_count.get(ir.ir_id, 0),
@@ -127,20 +148,20 @@ class GetLeadershipTracker(APIView):
         people = {ir.ir_id: person(ir) for ir in leaders}
 
         # Each non-CTC sits under the nearest CTC above them; a CTC is its own group.
-        groups = {ir.ir_id: {"ctc": people[ir.ir_id], **{k: [] for k in ("ldc", "ls", "pro")}}
+        groups = {ir.ir_id: {"ctc": people[ir.ir_id], **{k: [] for k in UNDER_CTC}}
                   for ir in leaders if ir.ir_access_level == AccessLevel.CTC}
-        unassigned = {k: [] for k in ("ldc", "ls", "pro")}
+        unassigned = {k: [] for k in UNDER_CTC}
         for ir in leaders:
             if ir.ir_access_level == AccessLevel.CTC:
                 continue
             ctc = next((a for a in ancestors(ir) if a.ir_access_level == AccessLevel.CTC), None)
             bucket = groups[ctc.ir_id] if ctc else unassigned
-            bucket[RANKS[ir.ir_access_level]].append(people[ir.ir_id])
+            bucket[_rank_key(ir)].append(people[ir.ir_id])
 
         def sorted_group(g):
-            for k in ("ldc", "ls", "pro"):
+            for k in UNDER_CTC:
                 g[k].sort(key=lambda p: p["ir_name"].lower())
-            members = g["ldc"] + g["ls"] + g["pro"]
+            members = [p for k in UNDER_CTC for p in g[k]]
             g["counts"] = {k: v for k, v in _tally(members).items() if k != "ctc"}
             return g
 
@@ -153,7 +174,7 @@ class GetLeadershipTracker(APIView):
         return Response({
             "counts": _tally(list(people.values())),
             "groups": out,
-            "unassigned": unassigned if (unassigned["ldc"] or unassigned["ls"] or unassigned["pro"]) else None,
+            "unassigned": unassigned if any(unassigned[k] for k in UNDER_CTC) else None,
             "week_number": week_number,
             "year": year,
         })
@@ -304,7 +325,7 @@ class CampRoster(APIView):
         leaders += list(Ir.objects.filter(ir_id__in=went - listed))
         people = sorted(
             ({"ir_id": ir.ir_id, "ir_name": ir.ir_name,
-              "rank": RANKS.get(ir.ir_access_level, "ir"), "attended": ir.ir_id in went} for ir in leaders),
+              "rank": _rank_key(ir), "attended": ir.ir_id in went} for ir in leaders),
             key=lambda p: (RANK_KEYS.index(p["rank"]) if p["rank"] in RANK_KEYS else 99, p["ir_name"].lower()),
         )
         return Response({"camp": _camp_row(camp, len(went)), "people": people})
@@ -363,9 +384,11 @@ def _camp_leader(requester_id, ir_id):
         return None, Response({"detail": "Requester IR not found"}, status=status.HTTP_404_NOT_FOUND)
     if requester.ir_access_level > AccessLevel.LDC:
         return None, Response({"detail": "Only an LDC or above can add camp dates"}, status=status.HTTP_403_FORBIDDEN)
-    leader = _leaders().filter(ir_id=ir_id or "").first()
+    # A leader, or a plain IR (whose first AITP date is what makes them an AITP).
+    leader = Ir.objects.filter(
+        ir_id=ir_id or "", ir_access_level__in=[*RANKS, AccessLevel.IR]).first()
     if not leader:
-        return None, _bad("Only a CTC, LDC, LS or PRO can have camps", status.HTTP_404_NOT_FOUND)
+        return None, _bad("Only an IR, PRO, LS, LDC or CTC can have camps", status.HTTP_404_NOT_FOUND)
     if requester.ir_access_level != AccessLevel.ADMIN and leader.ir_id != requester.ir_id:
         if leader.ir_access_level <= requester.ir_access_level or not requester.can_view_ir(leader):
             return None, Response({"detail": "Not authorized for this person"}, status=status.HTTP_403_FORBIDDEN)
@@ -399,6 +422,8 @@ class LeaderCampDates(APIView):
         rank, error = _clean_rank(request.data.get("rank"))
         if error:
             return error
+        if leader.ir_access_level == AccessLevel.IR and rank != AITP:
+            return _bad("An IR can only have an AITP camp")
         day, error = _parse_date(request.data.get("date"))
         if error:
             return error

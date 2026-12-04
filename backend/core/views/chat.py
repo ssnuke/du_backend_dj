@@ -91,7 +91,7 @@ def _can_chat_with(requester, target):
     if level == AccessLevel.CTC:
         if target.ir_access_level == AccessLevel.ADMIN:
             return True
-        return requester.can_view_ir(target)
+        return requester.can_view_ir_for_chat(target)
 
     if level == AccessLevel.LDC:
         if target.ir_access_level == AccessLevel.ADMIN:
@@ -103,7 +103,7 @@ def _can_chat_with(requester, target):
     if level == AccessLevel.LS:
         if target.ir_access_level == AccessLevel.ADMIN:
             return True
-        return requester.can_view_ir(target)
+        return requester.can_view_ir_for_chat(target)
 
     if level == AccessLevel.GC:
         # GC can chat with their own downline (team members) and their upline LDC(s)
@@ -118,7 +118,7 @@ def _can_chat_with(requester, target):
         return _is_in_upline(requester, target)
 
     # IR — only with people who can already view them (handled by can_view_ir on the other side)
-    return requester.can_view_ir(target)
+    return requester.can_view_ir_for_chat(target)
 
 
 def _is_room_member(room, ir):

@@ -20,6 +20,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.utils.team_scope import ls_can_see_pocket, visible_in_team
 from core.utils.team_tag import team_tags, tag_fields
 from core.models import (
     AccessLevel, InfoDetail, Ir, PlanDetail, Pocket, PocketMember, Team, TeamMember, UVDetail,
@@ -56,7 +57,12 @@ def _resolve_members(viewer, params):
             return forbidden("Not authorized to view this pocket")
         if viewer.ir_access_level > AccessLevel.LS and not is_head:
             return forbidden("Only pocket heads can view their pocket details")
+        if viewer.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(viewer, pocket):
+            return forbidden("You can only view pockets with your own people in them")
         ids = list(PocketMember.objects.filter(pocket=pocket, ir__status=True).values_list("ir_id", flat=True))
+        allowed = visible_in_team(viewer, pocket.team) if viewer.ir_access_level <= AccessLevel.LS else None
+        if allowed is not None:
+            ids = [i for i in ids if i in allowed]
         return ids, pocket.name, None
 
     if team_id:
@@ -66,6 +72,9 @@ def _resolve_members(viewer, params):
         if not viewer.can_view_team(team):
             return forbidden("Not authorized to view this team")
         ids = list(TeamMember.objects.filter(team=team, ir__status=True).values_list("ir_id", flat=True))
+        allowed = visible_in_team(viewer, team) if viewer.ir_access_level <= AccessLevel.LS else None
+        if allowed is not None:                                # their own people, not the whole team
+            ids = [i for i in ids if i in allowed]
         return ids, team.name, None
 
     if member_id:

@@ -681,7 +681,14 @@ class GetTeamMembers(APIView):
                 week_number, year, info_week_start, info_week_end = get_week_info_friday_to_friday()
                 _, _, plan_week_start, plan_week_end = get_week_info_monday_to_sunday()
 
-            members = list(TeamMember.objects.filter(team_id=team_id, ir__status=True).select_related("ir", "ir__team_leader"))
+            members = TeamMember.objects.filter(team_id=team_id, ir__status=True).select_related("ir", "ir__team_leader")
+            # An LS sees their own pockets' people and their downline, not the whole team.
+            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+                from core.utils.team_scope import visible_in_team
+                allowed = visible_in_team(requester, team)
+                if allowed is not None:
+                    members = members.filter(ir_id__in=allowed)
+            members = list(members)
 
             # Map team roles to access level numbers (matching AccessLevel class)
             # Admin=1, CTC=2, LDC=3, LS=4, GC=5, IR=6
@@ -1378,12 +1385,12 @@ def build_group_week_block(ir, week_number, year, week_start, week_end,
         )
         if not team:
             return None
-        member_ids = list(
-            TeamMember.objects.filter(team=team, ir__status=True)
-            .values_list("ir_id", flat=True).distinct()
-        )
+        # Only what is theirs: the pockets they are in and the people in them (and
+        # their own downline in the team) — not every pocket and person on the team.
+        from core.utils.team_scope import ls_pocket_ids, ls_visible_member_ids
+        member_ids = sorted(ls_visible_member_ids(ir, team))
         pockets = list(
-            Pocket.objects.filter(team=team, is_active=True).order_by("id")
+            Pocket.objects.filter(id__in=ls_pocket_ids(ir, team)).order_by("id")
         )
         kind, group_id, group_name = "team", team.id, team.name
 
@@ -1414,7 +1421,7 @@ def build_group_week_block(ir, week_number, year, week_start, week_end,
     # rather than re-queried, so pocket count doesn't drive query count.
     pocket_member_map = {}
     for pid, mid in PocketMember.objects.filter(
-        pocket__in=pockets, ir__status=True
+        pocket__in=pockets, ir__status=True, ir_id__in=member_ids
     ).values_list("pocket_id", "ir_id"):
         pocket_member_map.setdefault(pid, []).append(mid)
 
@@ -2730,6 +2737,12 @@ class GetTeamInfoTotal(APIView):
             return Response({"detail": "Invalid week parameters"}, status=status.HTTP_400_BAD_REQUEST)
 
         links = TeamMember.objects.filter(team=team)
+        # An LS, or a co-LDC, adds up only their own people (see team_scope).
+        if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+            from core.utils.team_scope import visible_in_team
+            allowed = visible_in_team(requester, team)
+            if allowed is not None:
+                links = links.filter(ir_id__in=allowed)
         member_ids = links.values_list("ir_id", flat=True)
         from_date = request.GET.get("from_date")
         to_date = request.GET.get("to_date")
@@ -2930,6 +2943,12 @@ class GetTeamUVTotal(APIView):
                     )
             
             links = TeamMember.objects.filter(team=team)
+            # An LS, or a co-LDC, adds up only their own people (see team_scope).
+            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+                from core.utils.team_scope import visible_in_team
+                allowed = visible_in_team(requester, team)
+                if allowed is not None:
+                    links = links.filter(ir_id__in=allowed)
             member_ids = links.values_list("ir_id", flat=True)
             
             # Note: UV counts are stored as counters in Ir model, not as detailed records with dates
@@ -3056,6 +3075,12 @@ class GetVisibleTeams(APIView):
                 if m.ir.status and not (m.role == TeamRole.LDC and m.ir == team.created_by)
             ]
             ids = [m.ir_id for m in filtered]
+            # An LS, or an LDC on a team they did not create, adds up only their own people.
+            if ir.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+                from core.utils.team_scope import visible_in_team
+                allowed = visible_in_team(ir, team)
+                if allowed is not None:
+                    ids = [i for i in ids if i in allowed]
             team_member_map[team.id] = ids
             all_member_ids.update(ids)
 
@@ -3311,7 +3336,7 @@ def get_status_manageable_irs(requester):
 # The People list's views. "players" / "promoted" use the Players scope (Players belong
 # to no team, so the team-based scope would miss them for an LDC); the docs views and
 # the rest use the usual scope. "docs" is the older name for docs_incomplete.
-PEOPLE_FILTERS = ("all", "players", "promoted", "docs_complete", "docs_incomplete", "docs", "inactive", "chat")
+PEOPLE_FILTERS = ("all", "active", "players", "promoted", "docs_complete", "docs_incomplete", "docs", "inactive", "chat")
 
 
 class GetIrsForStatusManagement(APIView):
@@ -3377,7 +3402,9 @@ class GetIrsForStatusManagement(APIView):
             queryset = queryset.filter(ir_id__in=full_docs) if view == "docs_complete" else queryset.exclude(ir_id__in=full_docs)
         else:
             queryset = get_status_manageable_irs(requester)
-            if view == "inactive":
+            if view == "active":
+                queryset = queryset.filter(status=True, chat_only=False)
+            elif view == "inactive":
                 queryset = queryset.filter(status=False)
             elif view == "chat":
                 queryset = queryset.filter(status=True, chat_only=True)

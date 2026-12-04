@@ -25,13 +25,14 @@ class GroupWeekBlockTests(TestCase):
         _, _, cls.pws, cls.pwe = get_week_info_monday_to_sunday(week_number=WEEK, year=YEAR)
         cls.seq = 0
 
-        def mk(name, lvl):
+        def mk(name, lvl, parent=None):
             cls.seq += 1
             return Ir.objects.create(ir_id=f"TST{cls.seq:05d}", ir_name=name,
                                      ir_email=f"t{cls.seq}@t.t", ir_password="x",
-                                     ir_access_level=lvl, status=True)
+                                     ir_access_level=lvl, status=True, parent_ir=parent)
 
         cls.team = Team.objects.create(name="RELENTLESS RISERS")
+        # This LS has the whole team in their own downline, so they see all of it.
         cls.ls = mk("LS Leader", AccessLevel.LS)
         TeamMember.objects.create(team=cls.team, ir=cls.ls, role=TeamRole.LS)
 
@@ -43,7 +44,7 @@ class GroupWeekBlockTests(TestCase):
                 pocket_weekly_info_target=it, pocket_weekly_plan_target=pt)
             for nm, infos, plans in members:
                 head = nm.startswith("HEAD")
-                person = mk(nm.replace("HEAD ", ""), AccessLevel.GC if head else AccessLevel.IR)
+                person = mk(nm.replace("HEAD ", ""), AccessLevel.GC if head else AccessLevel.IR, cls.ls)
                 if head and pname == "Gagan's pocket":
                     cls.gc_head = person
                 TeamMember.objects.create(team=cls.team, ir=person, role=TeamRole.IR)
@@ -56,7 +57,7 @@ class GroupWeekBlockTests(TestCase):
                         plan_date=cls.pws + datetime.timedelta(days=k % 6, hours=2))
 
         # One team member deliberately in no pocket.
-        cls.loose = mk("Unpocketed Person", AccessLevel.IR)
+        cls.loose = mk("Unpocketed Person", AccessLevel.IR, cls.ls)
         TeamMember.objects.create(team=cls.team, ir=cls.loose, role=TeamRole.IR)
         InfoDetail.objects.create(ir=cls.loose, response="A", info_name="x",
             info_date=cls.ws + datetime.timedelta(days=1, hours=2))
@@ -173,3 +174,76 @@ class GroupWeekBlockTests(TestCase):
                                ir_password="x", ir_access_level=AccessLevel.IR, status=True)
         self.assertIsNone(self.block(gc))
         self.assertIsNone(self.block(ir))
+
+
+class LsSeesOnlyTheirOwnTests(TestCase):
+    """An LS in a team sees their own pockets and downline, not every pocket and person."""
+
+    @classmethod
+    def setUpTestData(cls):
+        _, _, cls.ws, cls.we = get_week_info_friday_to_friday(week_number=WEEK, year=YEAR)
+        _, _, cls.pws, cls.pwe = get_week_info_monday_to_sunday(week_number=WEEK, year=YEAR)
+
+        def mk(ir_id, name, lvl, parent=None):
+            return Ir.objects.create(ir_id=ir_id, ir_name=name, ir_email=f"{ir_id}@t.t", ir_password="x",
+                                     ir_access_level=lvl, status=True, parent_ir=parent)
+        cls.ldc = mk("L1", "Ldc", AccessLevel.LDC)
+        cls.ls_a = mk("A1", "Ls A", AccessLevel.LS, cls.ldc)
+        cls.ls_b = mk("B1", "Ls B", AccessLevel.LS, cls.ldc)
+        cls.a_member = mk("A2", "In A's pocket", AccessLevel.IR, cls.ls_a)
+        cls.a_down = mk("A3", "A's downline, no pocket", AccessLevel.IR, cls.ls_a)
+        cls.b_member = mk("B2", "In B's pocket", AccessLevel.IR, cls.ls_b)
+        cls.stranger = mk("S1", "In no pocket of A", AccessLevel.IR, cls.ldc)
+
+        cls.team = Team.objects.create(name="RELENTLESS RISERS", created_by=cls.ldc)
+        for ir in (cls.ls_a, cls.ls_b, cls.a_member, cls.a_down, cls.b_member, cls.stranger):
+            TeamMember.objects.create(team=cls.team, ir=ir, role=TeamRole.LS if ir.ir_access_level == AccessLevel.LS else TeamRole.IR)
+        cls.pocket_a = Pocket.objects.create(team=cls.team, name="A's pocket", is_active=True)
+        cls.pocket_b = Pocket.objects.create(team=cls.team, name="B's pocket", is_active=True)
+        PocketMember.objects.create(pocket=cls.pocket_a, ir=cls.ls_a, role=TeamRole.LS, is_head=True)
+        PocketMember.objects.create(pocket=cls.pocket_a, ir=cls.a_member, role=TeamRole.IR)
+        PocketMember.objects.create(pocket=cls.pocket_b, ir=cls.ls_b, role=TeamRole.LS, is_head=True)
+        PocketMember.objects.create(pocket=cls.pocket_b, ir=cls.b_member, role=TeamRole.IR)
+        for ir in (cls.a_member, cls.b_member, cls.stranger):
+            InfoDetail.objects.create(ir=ir, response="A", info_name="x", info_date=cls.ws + datetime.timedelta(days=1, hours=2))
+
+    def block(self, who):
+        return build_group_week_block(who, WEEK, YEAR, self.ws, self.we, self.pws, self.pwe)
+
+    def get(self, url, who):
+        return self.client.get(url, {"requester_ir_id": who.ir_id})
+
+    def test_the_week_panel_has_only_their_pockets_and_people(self):
+        g = self.block(self.ls_a)
+        self.assertEqual({c["name"] for c in g["children"] if c["kind"] == "pocket"}, {"A's pocket"})
+        names = {m["ir_name"] for m in g["members"]}
+        self.assertEqual(names, {"Ls A", "In A's pocket", "A's downline, no pocket"})
+        self.assertEqual(g["totals"]["info_done"], 1)            # only A's member, not B's or the stranger's
+
+    def test_the_other_ls_sees_theirs_not_the_first(self):
+        names = {m["ir_name"] for m in self.block(self.ls_b)["members"]}
+        self.assertEqual(names, {"Ls B", "In B's pocket"})
+
+    def test_pocket_list_and_detail_are_limited_to_their_pockets(self):
+        listed = self.get(f"/api/pockets/{self.team.id}/", self.ls_a).json()
+        self.assertEqual([p["name"] for p in listed], ["A's pocket"])
+        self.assertEqual(self.get(f"/api/pocket/{self.pocket_a.id}/", self.ls_a).status_code, 200)
+        self.assertEqual(self.get(f"/api/pocket/{self.pocket_b.id}/", self.ls_a).status_code, 403)
+
+    def test_week_breakdown_cannot_open_someone_elses_pocket_or_the_whole_team(self):
+        base = f"/api/week_breakdown/{self.ls_a.ir_id}/"
+        p = {"metric": "info", "week": WEEK, "year": YEAR}
+        self.assertEqual(self.client.get(base, {**p, "pocket_id": self.pocket_a.id}).status_code, 200)
+        self.assertEqual(self.client.get(base, {**p, "pocket_id": self.pocket_b.id}).status_code, 403)
+        r = self.client.get(base, {**p, "team_id": self.team.id}).json()
+        self.assertEqual({x["ir_id"] for x in r["people"]}, {"A2"})        # not B2 or S1
+
+    def test_team_members_list_is_limited(self):
+        r = self.client.get(f"/api/team_members/{self.team.id}/", {"requester_ir_id": "A1", "week": WEEK, "year": YEAR})
+        self.assertEqual({m["ir"] for m in r.json()}, {"A1", "A2", "A3"})
+
+    def test_the_ldc_who_runs_the_team_still_sees_everything(self):
+        listed = self.get(f"/api/pockets/{self.team.id}/", self.ldc).json()
+        self.assertEqual({p["name"] for p in listed}, {"A's pocket", "B's pocket"})
+        r = self.client.get(f"/api/team_members/{self.team.id}/", {"requester_ir_id": "L1", "week": WEEK, "year": YEAR})
+        self.assertEqual(len(r.json()), 6)

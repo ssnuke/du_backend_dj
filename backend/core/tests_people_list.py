@@ -62,6 +62,13 @@ class PeopleListTests(TestCase):
         self.assertEqual(set(self.rows("inactive")), {"P05"})
         self.assertEqual(set(self.rows("chat")), {"P06"})
 
+    def test_active_filter_leaves_out_inactive_and_chat_only(self):
+        active = set(self.rows("active"))
+        self.assertIn("P04", active)
+        self.assertNotIn("P05", active)     # inactive
+        self.assertNotIn("P06", active)     # chat only
+        self.assertEqual(active | {"P05", "P06"}, set(self.rows("all")))   # together they are everyone
+
     def test_docs_incomplete_is_every_active_person_missing_a_document(self):
         # Not just Players: an IR or an LDC with nothing on record is someone to chase too.
         # Inactive people and Admin/CTC are left out.

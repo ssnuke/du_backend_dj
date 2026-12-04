@@ -476,46 +476,77 @@ class Ir(models.Model):
             current = current.parent_ir
         return False
 
+    def _in_my_pockets(self, target_ir):
+        """target_ir is in a pocket this IR is also a member of."""
+        from core.models import PocketMember
+        mine = PocketMember.objects.filter(ir=self, pocket__is_active=True).values("pocket_id")
+        return PocketMember.objects.filter(
+            ir=target_ir, pocket__is_active=True, pocket_id__in=mine,
+        ).exists()
+
     def can_view_ir(self, target_ir):
         """
-        Check if this IR can view target_ir's data based on role
-        - ADMIN: Can view everyone
-        - CTC: Can view subtree + admins
-        - LDC: Can view self + subtree + upline CTC/Admin
-        - LS: Can view self + team members + upline LDC/CTC
-        - GC/IR: Can view only self
+        Whether this IR can see target_ir's data. Always the viewer's OWN tree, never
+        somebody else's: sharing a team with a person (or an LDC) does not open their branch.
+
+        - ADMIN: everyone
+        - CTC: their downline (+ admins)
+        - LDC: their downline, members of teams they created, and their upline CTC/Admin
+        - LS: their downline, the people in the pockets they are in, and their upline LDC/CTC
+        - GC/IR: only themselves
         """
         # Can always view own data
         if self.ir_id == target_ir.ir_id:
             return True
 
-        # ADMIN can view everyone
         if self.ir_access_level == AccessLevel.ADMIN:
             return True
 
-        # CTC can view their subtree + team members + admins
+        if self.ir_access_level == AccessLevel.CTC:
+            if target_ir.ir_access_level == AccessLevel.ADMIN:
+                return True
+            return self.is_in_subtree(target_ir)
+
+        if self.ir_access_level == AccessLevel.LDC:
+            if self.is_in_subtree(target_ir):
+                return True
+            if self._is_member_of_own_team(target_ir):
+                return True
+            return self._is_upline_at_levels(target_ir, [AccessLevel.CTC, AccessLevel.ADMIN])
+
+        if self.ir_access_level == AccessLevel.LS:
+            if self.is_in_subtree(target_ir) or self._in_my_pockets(target_ir):
+                return True
+            return self._is_upline_at_levels(target_ir, [AccessLevel.LDC, AccessLevel.CTC])
+
+        # GC/IR can only view themselves
+        return False
+
+    def can_view_ir_for_chat(self, target_ir):
+        """
+        The OLD, wider rule — everyone who shares a team — kept only so who can message
+        whom does not change. Never use it to decide who may see someone's data.
+        """
+        if self.ir_id == target_ir.ir_id:
+            return True
+        if self.ir_access_level == AccessLevel.ADMIN:
+            return True
         if self.ir_access_level == AccessLevel.CTC:
             if target_ir.ir_access_level == AccessLevel.ADMIN:
                 return True
             if self.is_in_subtree(target_ir):
                 return True
             return self._is_in_same_team(target_ir)
-
-        # LDC can view subtree + team members + upline CTC/Admin
         if self.ir_access_level == AccessLevel.LDC:
             if self.is_in_subtree(target_ir):
                 return True
             if self._is_in_same_team(target_ir):
                 return True
             return self._is_upline_at_levels(target_ir, [AccessLevel.CTC, AccessLevel.ADMIN])
-
-        # LS can view team members + upline LDC/CTC
         if self.ir_access_level == AccessLevel.LS:
             if self._is_in_same_team(target_ir):
                 return True
             return self._is_upline_at_levels(target_ir, [AccessLevel.LDC, AccessLevel.CTC])
-
-        # GC/IR can only view themselves
         return False
 
     def can_edit_ir(self, target_ir):
@@ -524,7 +555,7 @@ class Ir(models.Model):
         - ADMIN: Can edit everyone
         - CTC: Can edit subtree
         - LDC: Can edit team members in their own created teams
-        - LS: Can add info/plan/UV for team members
+        - LS: Can add info/plan/UV for their downline and pocket members
         - GC/IR: Can edit only self
         """
         # Can always edit own data
@@ -543,9 +574,9 @@ class Ir(models.Model):
         if self.ir_access_level == AccessLevel.LDC:
             return self._is_member_of_own_team(target_ir)
         
-        # LS can add data for team members
+        # LS can edit their own downline and the people in their pockets
         if self.ir_access_level == AccessLevel.LS:
-            return self._is_in_same_team(target_ir)
+            return self.is_in_subtree(target_ir) or self._in_my_pockets(target_ir)
         
         # GC/IR can only edit themselves
         return False
@@ -625,7 +656,7 @@ class Ir(models.Model):
         - CTC: Can add for subtree
         - LDC: Can add for their whole downline (hierarchy subtree) and for
           members of teams they created
-        - LS: Can add for team members (in teams they belong to)
+        - LS: Can add for their own downline and the people in their pockets
         - GC: Can add only for self, unless they're a pocket head, in which
           case they can also add for their downlines (hierarchy subtree)
         - IR: Can add only for self
@@ -651,9 +682,9 @@ class Ir(models.Model):
         if self.ir_access_level == AccessLevel.LDC:
             return self.is_in_subtree(target_ir) or self._is_member_of_own_team(target_ir)
         
-        # LS can add for team members
+        # LS can add for their own downline and the people in their pockets
         if self.ir_access_level == AccessLevel.LS:
-            return self._is_in_same_team(target_ir)
+            return self.is_in_subtree(target_ir) or self._in_my_pockets(target_ir)
 
         # GC pocket heads can add for their downlines (hierarchy subtree)
         if self.ir_access_level == AccessLevel.GC:

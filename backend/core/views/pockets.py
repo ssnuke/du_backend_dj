@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from collections import Counter
 import pytz
 
+from core.utils.team_scope import visible_in_team, visible_pocket_ids, ls_can_see_pocket, trim_pocket
 from core.models import (
     Ir, Team, Pocket, PocketMember, WeeklyTarget,
     AccessLevel, TeamRole, TeamWeeklyTargets,
@@ -186,9 +187,17 @@ class GetPockets(APIView):
                     members__ir=requester,
                     members__is_head=True
                 ).distinct().order_by('name').prefetch_related(members_prefetch)
+            elif visible_in_team(requester, team) is not None:
+                # An LS (or a co-LDC) sees the pockets that hold their own people, not every pocket.
+                pockets = Pocket.objects.filter(
+                    team=team, is_active=True, id__in=visible_pocket_ids(visible_in_team(requester, team), team),
+                ).order_by('name').prefetch_related(members_prefetch)
             else:
                 pockets = Pocket.objects.filter(team=team, is_active=True).order_by('name').prefetch_related(members_prefetch)
             serializer = PocketDetailedSerializer(pockets, many=True)
+            visible = visible_in_team(requester, team) if requester.ir_access_level <= AccessLevel.LS else None
+            if visible is not None:
+                return Response([trim_pocket(dict(p), visible) for p in serializer.data], status=status.HTTP_200_OK)
             return Response(serializer.data, status=status.HTTP_200_OK)
         
         except Exception as e:
@@ -232,6 +241,13 @@ class GetPocketDetail(APIView):
                         status=status.HTTP_403_FORBIDDEN
                     )
             
+            # An LS (or a co-LDC) opens a pocket only if it holds their own people
+            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(requester, pocket):
+                return Response(
+                    {"error": "You can only view pockets with your own people in them"},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
             # For GC/IR: only allow if they're the pocket head
             if requester.ir_access_level > AccessLevel.LS:
                 if not PocketMember.objects.filter(pocket=pocket, ir=requester, is_head=True).exists():
@@ -242,6 +258,9 @@ class GetPocketDetail(APIView):
             
             serializer = PocketDetailedSerializer(pocket)
             data = dict(serializer.data)
+            visible_ids = visible_in_team(requester, pocket.team) if requester.ir_access_level <= AccessLevel.LS else None
+            if visible_ids is not None:
+                trim_pocket(data, visible_ids)    # they see only their own people in it
 
             # ?week=&year= attaches each member's numbers for that week, in
             # three bulk queries. Optional so existing callers that only need
@@ -257,7 +276,8 @@ class GetPocketDetail(APIView):
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-                member_ids = [pm.ir_id for pm in pocket.members.all()]
+                member_ids = [pm.ir_id for pm in pocket.members.all()
+                              if visible_ids is None or pm.ir_id in visible_ids]
                 infos, plans, uvs, info_days, (week_start, week_end) = build_pocket_week_metrics(
                     member_ids, week_number, year
                 )
@@ -752,6 +772,12 @@ class GetPocketTargets(APIView):
                         status=status.HTTP_403_FORBIDDEN
                     )
             
+            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(requester, pocket):
+                return Response(
+                    {"error": "You can only view pockets with your own people in them"},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
             targets = WeeklyTarget.objects.filter(
                 pocket=pocket,
                 week_number=week_number,
