@@ -511,6 +511,42 @@ class AttendanceOverviewTests(TestCase):
         self.assertEqual(body["total"], {"present": 0, "expected": 0, "rate": None})
         self.assertEqual(body["teams_recorded"], 0)
 
+    # --- CTC by CTC ---
+
+    def test_the_overview_is_grouped_by_ctc_then_ldc(self):
+        self.take(self.team_v, ["OVAR", "OLSA", "OA1", "OB1"])
+        self.take(self.team_r, ["ORAS", "OLSR", "OR1", "OR2"])
+        body = self.overview().json()
+        [ctc] = [c for c in body["ctcs"] if c["ctc"]["ir_id"] == "OCTC"]
+        self.assertEqual((ctc["present"], ctc["expected"], ctc["rate"]), (8, 11, 73))
+        self.assertEqual([v["ldc"]["ir_id"] for v in ctc["ldcs"]], ["ORAS", "OVAR", "OIDLE"])   # best rate first, idle last
+        varsha = next(v for v in ctc["ldcs"] if v["ldc"]["ir_id"] == "OVAR")
+        self.assertEqual({(b["ls"] or {}).get("ir_id") for b in varsha["leaders"]}, {None, "OLSA", "OLSB"})
+        self.assertIsNone(body["no_ctc"])
+        self.assertTrue(body["verticals"])                                # the LDC-only list is still there
+
+    def test_a_ctc_with_nothing_recorded_is_listed_as_not_taken(self):
+        other = Ir(ir_id="OCTC2", ir_name="Quiet Ctc", ir_email="q@t.t", ir_password="x",
+                   ir_access_level=AccessLevel.CTC, status=True, parent_ir=self.admin)
+        other.save()
+        self.take(self.team_v, ["OA1"])
+        by = {c["ctc"]["ir_id"]: c for c in self.overview().json()["ctcs"]}
+        self.assertEqual((by["OCTC2"]["expected"], by["OCTC2"]["rate"]), (0, None))
+        self.assertEqual([c["ctc"]["ir_id"] for c in self.overview().json()["ctcs"]], ["OCTC", "OCTC2"])
+
+    def test_people_directly_under_a_ctc_have_their_own_row_inside_it(self):
+        lone = Ir(ir_id="OLONE", ir_name="Lone IR", ir_email="l@t.t", ir_password="x",
+                  ir_access_level=AccessLevel.IR, status=True, parent_ir=self.ctc)
+        lone.save()
+        Ir.objects.filter(ir_id="OLONE").update(started_date=LONG_AGO)
+        TeamMember.objects.create(team=self.team_v, ir=lone, role=TeamRole.IR)
+        self.take(self.team_v, ["OLONE"])
+        [ctc] = [c for c in self.overview().json()["ctcs"] if c["ctc"]["ir_id"] == "OCTC"]
+        direct = [v for v in ctc["ldcs"] if v["ldc"] is None]
+        self.assertEqual(len(direct), 1)
+        self.assertEqual((direct[0]["present"], direct[0]["expected"]), (1, 1))
+        self.assertEqual(ctc["ldcs"][-1]["ldc"], None)                    # the "directly under" row is last
+
     # --- within a vertical: per LS, and who did not come ---
 
     def test_a_vertical_breaks_down_by_ls_with_the_absentees(self):

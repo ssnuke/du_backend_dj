@@ -510,7 +510,7 @@ class GetMyAttendance(APIView):
 
 
 # ---------------------------------------------------------------------------
-# admin overview: LDC by LDC
+# admin overview: CTC by CTC, then LDC by LDC
 # ---------------------------------------------------------------------------
 
 class GetAttendanceOverview(APIView):
@@ -519,8 +519,10 @@ class GetAttendanceOverview(APIView):
 
     The whole organisation's attendance for one gathering on one day, grouped by
     vertical: every person expected at that day's recorded gatherings is filed under
-    the LDC above them, and within that under their LS, with "X of Y attended" at
-    each level and the names of those who did not come.
+    the CTC above them, then the LDC above them, and within that under their LS, with
+    "X of Y attended" at each level and the names of those who did not come. `ctcs` is
+    that three-level tree (the app opens on the CTC rows and nothing below); `verticals`
+    is the same people by LDC alone, kept for older versions of the app.
 
     "Expected" follows the same principle as everywhere else: only teams that
     actually recorded a gathering that day count. A team that did not take attendance
@@ -553,7 +555,7 @@ class GetAttendanceOverview(APIView):
         # Everyone who could be an LDC or LS above somebody, by id.
         leaders = {
             ir.ir_id: ir
-            for ir in Ir.objects.filter(ir_access_level__in=[AccessLevel.LDC, AccessLevel.LS])
+            for ir in Ir.objects.filter(ir_access_level__in=[AccessLevel.CTC, AccessLevel.LDC, AccessLevel.LS])
         }
         people = Ir.objects.filter(ir_id__in=expected_ids)
 
@@ -575,11 +577,21 @@ class GetAttendanceOverview(APIView):
                        if c in leaders and leaders[c].ir_access_level == AccessLevel.LS), None)
             return ldc, ls
 
+        def ctc_above(ir):
+            """The CTC this person sits under (a CTC is their own)."""
+            if ir.ir_access_level == AccessLevel.CTC:
+                return ir.ir_id
+            chain = [part for part in ir.hierarchy_path.split("/") if part][:-1]
+            return next((c for c in reversed(chain)
+                         if c in leaders and leaders[c].ir_access_level == AccessLevel.CTC), None)
+
         # vertical key -> leader key -> [expected people]
         grid = {}
+        by_ctc = {}     # ctc -> ldc -> ls -> [expected people]
         for ir in people:
             ldc, ls = placement(ir)
             grid.setdefault(ldc, {}).setdefault(ls, []).append(ir)
+            by_ctc.setdefault(ctc_above(ir), {}).setdefault(ldc, {}).setdefault(ls, []).append(ir)
 
         def rate(present, expected):
             return round(100 * present / expected) if expected else None
@@ -617,6 +629,33 @@ class GetAttendanceOverview(APIView):
         verticals.sort(key=lambda v: (v["expected"] == 0, -(v["rate"] or 0), v["ldc"]["ir_name"].lower()))
 
         unassigned = vertical_block(None, grid[None]) if None in grid else None
+
+        # The same people CTC by CTC: each CTC's LDCs (every active one, so a vertical that
+        # recorded nothing shows as such), and anyone with no CTC above them kept apart.
+        for ldc in leaders.values():
+            if ldc.ir_access_level == AccessLevel.LDC and ldc.status:
+                by_ctc.setdefault(ctc_above(ldc), {}).setdefault(ldc.ir_id, {})
+        for ctc in leaders.values():
+            if ctc.ir_access_level == AccessLevel.CTC and ctc.status:
+                by_ctc.setdefault(ctc.ir_id, {})
+
+        def ctc_block(ctc_id, by_ldc):
+            ldcs = [vertical_block(ldc, by_ls) for ldc, by_ls in by_ldc.items()]
+            # LDCs with something recorded first (best rate first), the idle ones after by name;
+            # people with no LDC between them and the CTC come last.
+            ldcs.sort(key=lambda v: (v["ldc"] is None, v["expected"] == 0, -(v["rate"] or 0),
+                                     (v["ldc"] or {}).get("ir_name", "").lower()))
+            present = sum(v["present"] for v in ldcs)
+            expected = sum(v["expected"] for v in ldcs)
+            ctc = leaders.get(ctc_id)
+            return {
+                "ctc": {"ir_id": ctc.ir_id, "ir_name": ctc.ir_name, "active": ctc.status} if ctc else None,
+                "present": present, "expected": expected, "rate": rate(present, expected), "ldcs": ldcs,
+            }
+
+        ctcs = [ctc_block(c, by_ldc) for c, by_ldc in by_ctc.items() if c is not None]
+        ctcs.sort(key=lambda c: (c["expected"] == 0, -(c["rate"] or 0), c["ctc"]["ir_name"].lower()))
+        no_ctc = ctc_block(None, by_ctc[None]) if None in by_ctc else None
         total_present = len(present_ids & expected_ids)
         return Response({
             "kind": kind,
@@ -624,6 +663,8 @@ class GetAttendanceOverview(APIView):
             "teams_recorded": len(sessions),
             "total": {"present": total_present, "expected": len(expected_ids),
                       "rate": rate(total_present, len(expected_ids))},
+            "ctcs": ctcs,
+            "no_ctc": no_ctc if (no_ctc and no_ctc["expected"] > 0) else None,
             "verticals": verticals,
             "unassigned": unassigned,
         })
