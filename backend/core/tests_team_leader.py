@@ -146,8 +146,14 @@ class TeamLeaderTests(TestCase):
         other = mk("T07", "Other", AccessLevel.IR, self.ldc2)
         self.assertEqual(self.change(self.ldc1, other, "T03").status_code, 403)
 
-    def test_cannot_pick_a_non_ldc_and_leaders_have_no_team(self):
+    def test_a_ctc_can_be_picked_as_the_team(self):
+        r = self.change(self.ldc1, self.member, "T02")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(Ir.objects.get(ir_id="T06").team_leader_id, "T02")
+
+    def test_cannot_pick_a_non_leader_and_leaders_have_no_team(self):
         self.assertEqual(self.change(self.ldc1, self.member, "T05").status_code, 400)
+        self.assertEqual(self.change(self.ldc1, self.member, "T01").status_code, 400)   # the admin
         self.assertEqual(self.change(self.ctc, self.ldc1, "T04").status_code, 400)
 
     # ── deleting the LDC ──────────────────────────────────────────────────
@@ -157,10 +163,12 @@ class TeamLeaderTests(TestCase):
         self.assertEqual(Ir.objects.get(ir_id="T05").team_leader_id, "T02")
 
     # ── options + serializer ──────────────────────────────────────────────
-    def test_dropdown_lists_active_ldcs_only(self):
+    def test_dropdown_lists_active_ctcs_and_ldcs_only(self):
+        names = [r["ir_name"] for r in self.client.get("/api/team_leaders/").json()["results"]]
+        self.assertEqual(names, ["Ctc", "Rasita", "Varsha"])
         Ir.objects.filter(ir_id="T04").update(status=False)
         names = [r["ir_name"] for r in self.client.get("/api/team_leaders/").json()["results"]]
-        self.assertEqual(names, ["Varsha"])
+        self.assertEqual(names, ["Ctc", "Varsha"])
 
     def test_single_ir_carries_the_team_name(self):
         data = self.client.get(f"/api/ir/{self.member.ir_id}/").json()

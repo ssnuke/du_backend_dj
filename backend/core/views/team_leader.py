@@ -8,7 +8,7 @@ from core.utils.team_tag import clean_team_leader, team_leader_options
 
 
 class TeamLeaderOptions(APIView):
-    """GET /api/team_leaders/ — the active LDCs to pick from. Names only."""
+    """GET /api/team_leaders/ — the active CTCs and LDCs to pick from. Names only."""
 
     def get(self, request):
         return Response({"results": team_leader_options()})
@@ -18,7 +18,7 @@ class IrTeamLeaderUpdate(APIView):
     """
     PATCH /api/ir/<ir_id>/team_leader/  {"requester_ir_id", "team_leader_ir_id"}
 
-    LDC and above move a member they can see to another LDC's team. Only a label
+    LDC and above move a member they can see to another CTC's or LDC's team. Only a label
     changes: who can see whom does not.
     """
 
@@ -39,7 +39,7 @@ class IrTeamLeaderUpdate(APIView):
 
         leader, error = clean_team_leader(request.data.get("team_leader_ir_id"))
         if error or leader is None:
-            return Response({"detail": error or "Choose an LDC"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"detail": error or "Choose a CTC or LDC"}, status=status.HTTP_400_BAD_REQUEST)
 
         target.team_leader = leader
         target.save(update_fields=["team_leader"])
