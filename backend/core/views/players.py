@@ -36,11 +36,12 @@ VIEW_PROMOTED = "promoted"
 
 def people_in_scope(requester):
     """
-    The people a requester answers for when it comes to Players: everyone for
-    Admin and CTC; for an LDC, their hierarchy plus anyone they registered.
+    The people a requester answers for when it comes to Players: everyone for the
+    Admin; for a CTC or an LDC, their own hierarchy plus anyone they registered
+    (never another leader's tree).
     """
     scoped = Ir.objects.all()
-    if requester.ir_access_level == AccessLevel.LDC:
+    if requester.ir_access_level in (AccessLevel.LDC, AccessLevel.CTC):
         registered = IrPendingRequest.objects.filter(
             requested_by=requester,
             action_type=IrPendingRequest.ActionType.REGISTER,

@@ -52,7 +52,8 @@ def visible_in_team(viewer, team):
     level = viewer.ir_access_level
     if level == AccessLevel.LS:
         return ls_visible_member_ids(viewer, team)
-    if level == AccessLevel.LDC:
+    if level in (AccessLevel.LDC, AccessLevel.CTC):
+        # Runs it: made it, or it was made by someone in their own tree.
         runs_it = team.created_by_id == viewer.ir_id or (
             team.created_by_id and viewer.is_in_subtree(team.created_by))
         if runs_it:

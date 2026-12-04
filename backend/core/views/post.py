@@ -1526,6 +1526,14 @@ class ChangeIRAccessLevel(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
+        # A CTC changes ranks inside their own tree only, never another CTC's people.
+        if acting_ir.ir_access_level == 2 and not acting_ir.is_in_subtree(target_ir):
+            if target_ir.ir_access_level != 1:      # (an Admin target gets its own message below)
+                return Response(
+                    {"detail": "You can only change the rank of people in your own tree"},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
         # CTC (2) cannot modify ADMIN (1) users
         if acting_ir.ir_access_level == 2 and target_ir.ir_access_level == 1:
             return Response(

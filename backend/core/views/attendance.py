@@ -51,7 +51,24 @@ def last_sunday_on_or_before(day):
 # who is on a team's roster, and which teams a person belongs to
 # ---------------------------------------------------------------------------
 
-def roster_irs(team):
+def roster_scope(team, viewer):
+    """
+    The people on a team's roll that `viewer` may see: their own downline and pockets
+    (an LS), or their own tree on a team they do not run (a co-LDC, a CTC from another
+    tree) — with the Players of those people. None means all of it. The attendance of
+    somebody else's branch is that branch's, even when you share the team.
+    """
+    from core.utils.team_scope import visible_in_team
+    allowed = visible_in_team(viewer, team) if viewer is not None else None
+    if allowed is None:
+        return None
+    players = Ir.objects.filter(
+        ir_access_level=AccessLevel.PLAYER, parent_ir_id__in=allowed,
+    ).values_list("ir_id", flat=True)
+    return set(allowed) | set(players)
+
+
+def roster_irs(team, viewer=None):
     """
     Active people expected at this team's gatherings: its members, plus Players
     whose referrer is on the team. Players have no team of their own (they join
@@ -68,7 +85,17 @@ def roster_irs(team):
         Ir.objects.filter(ir_access_level=AccessLevel.PLAYER, parent_ir_id__in=member_ids)
         .values_list("ir_id", flat=True)
     )
-    return Ir.objects.filter(ir_id__in=member_ids | player_ids, status=True, chat_only=False)
+    ids = member_ids | player_ids
+    scope = roster_scope(team, viewer)
+    if scope is not None:
+        ids &= scope
+    return Ir.objects.filter(ir_id__in=ids, status=True, chat_only=False)
+
+
+def scoped_present(session, scope):
+    """The ir_ids marked present at a session, limited to what the viewer may see."""
+    ids = set(session.marks.values_list("ir_id", flat=True)) if session else set()
+    return ids if scope is None else ids & scope
 
 
 def team_ids_of(ir):
@@ -164,11 +191,12 @@ class GetAttendanceTeams(APIView):
 
         today = today_ist()
         teams = list(visible_teams(viewer).order_by("name"))
-        todays = {
-            (s["team_id"], s["kind"]): s["n"]
-            for s in AttendanceSession.objects.filter(team__in=teams, date=today)
-            .values("team_id", "kind").annotate(n=Count("marks"))
-        }
+        scopes = {t.id: roster_scope(t, viewer) for t in teams}
+        todays = {}
+        for sess in AttendanceSession.objects.filter(team__in=teams, date=today):
+            n = len(scoped_present(sess, scopes[sess.team_id]))
+            if n or scopes[sess.team_id] is None:
+                todays[(sess.team_id, sess.kind)] = n
 
         def state(team, kind):
             n = todays.get((team.id, kind))
@@ -179,7 +207,7 @@ class GetAttendanceTeams(APIView):
             "last_sunday": last_sunday_on_or_before(today).isoformat(),
             "is_sunday": today.weekday() == 6,
             "teams": [{
-                "id": t.id, "name": t.name, "member_count": roster_irs(t).count(),
+                "id": t.id, "name": t.name, "member_count": roster_irs(t, viewer).count(),
                 "association": state(t, AttendanceKind.ASSOCIATION),
                 "sunday_system": state(t, AttendanceKind.SUNDAY_SYSTEM),
             } for t in teams],
@@ -206,10 +234,11 @@ class GetAttendanceSession(APIView):
             return bad
 
         session = AttendanceSession.objects.filter(team=team, kind=kind, date=day).first()
-        present_ids = set(session.marks.values_list("ir_id", flat=True)) if session else set()
+        scope = roster_scope(team, viewer)
+        present_ids = scoped_present(session, scope)
 
         # Someone who had not joined yet is not expected, and not counted absent.
-        roster = list(roster_irs(team).filter(started_date__lte=day))
+        roster = list(roster_irs(team, viewer).filter(started_date__lte=day))
         listed = {ir.ir_id for ir in roster}
         # Anyone already marked stays on the list even if they have since left the
         # roster (gone inactive, moved team): editing an old day must not lose them.
@@ -223,14 +252,16 @@ class GetAttendanceSession(APIView):
 
         # Who last marked someone, and when: so a leader above can see the roll was
         # taken (and by whom) without having to count the ticks.
-        last = (session.marks.select_related("marked_by").order_by("-marked_at").first()
-                if session else None)
+        last_marks = session.marks.select_related("marked_by").order_by("-marked_at") if session else None
+        if last_marks is not None and scope is not None:
+            last_marks = last_marks.filter(ir_id__in=scope)
+        last = last_marks.first() if last_marks is not None else None
         return Response({
             "team": {"id": team.id, "name": team.name},
             "kind": kind, "date": day.isoformat(),
             "last_marked_by": last.marked_by.ir_name if last and last.marked_by_id else None,
             "last_marked_at": last.marked_at.isoformat() if last else None,
-            "taken": session is not None,
+            "taken": session is not None and (scope is None or bool(present_ids)),
             "present_count": len(present_ids),
             "roster_count": len(people),
             "people": people,
@@ -272,7 +303,7 @@ class SetAttendance(APIView):
 
         with transaction.atomic():
             if present:
-                allowed = set(roster_irs(team).filter(ir_id__in=ids).values_list("ir_id", flat=True))
+                allowed = set(roster_irs(team, viewer).filter(ir_id__in=ids).values_list("ir_id", flat=True))
                 if ids - allowed:
                     return _error("Someone listed is not on this team's roster", status.HTTP_400_BAD_REQUEST)
                 session, _ = AttendanceSession.objects.get_or_create(
@@ -329,21 +360,23 @@ class GetAttendanceReport(APIView):
             denied = _leader_check(viewer, team)
             if denied:
                 return denied
-            return Response(self._team_report(team, kind, last))
+            return Response(self._team_report(team, kind, last, viewer))
         return Response(self._overview(viewer, kind, last))
 
     @staticmethod
-    def _team_report(team, kind, last):
+    def _team_report(team, kind, last, viewer=None):
         sessions = list(
             AttendanceSession.objects.filter(team=team, kind=kind).annotate(n=Count("marks")).order_by("-date")[:last]
         )[::-1]  # oldest first, the way a chart reads
+        scope = roster_scope(team, viewer)
         marks = {}
         for sid, ir in AttendanceMark.objects.filter(session__in=sessions).values_list("session_id", "ir_id"):
-            marks.setdefault(sid, set()).add(ir)
+            if scope is None or ir in scope:
+                marks.setdefault(sid, set()).add(ir)
 
-        roster = list(roster_irs(team))
+        roster = list(roster_irs(team, viewer))
         series = [{
-            "date": s.date.isoformat(), "present": s.n,
+            "date": s.date.isoformat(), "present": len(marks.get(s.id, ())),
             "roster": sum(1 for ir in roster if ir.started_date <= s.date),
         } for s in sessions]
 
@@ -400,15 +433,18 @@ class GetAttendanceReport(APIView):
             sessions = list(
                 AttendanceSession.objects.filter(team=team, kind=kind).annotate(n=Count("marks")).order_by("-date")[:last]
             )
-            roster_size = roster_irs(team).count()
-            rates = [100 * s.n / roster_size for s in sessions] if roster_size else []
+            scope = roster_scope(team, viewer)
+            # What was marked among the people this viewer may see.
+            counts = [len(scoped_present(s, scope)) for s in sessions]
+            roster_size = roster_irs(team, viewer).count()
+            rates = [100 * n / roster_size for n in counts] if roster_size else []
             out.append({
                 "id": team.id, "name": team.name, "roster": roster_size,
                 "sessions_held": len(sessions),
-                "avg_present": round(sum(s.n for s in sessions) / len(sessions), 1) if sessions else 0,
+                "avg_present": round(sum(counts) / len(sessions), 1) if sessions else 0,
                 "avg_rate": round(sum(rates) / len(rates)) if rates else None,
                 "last_date": sessions[0].date.isoformat() if sessions else None,
-                "last_present": sessions[0].n if sessions else None,
+                "last_present": counts[0] if sessions else None,
             })
         return {"kind": kind, "teams": out}
 

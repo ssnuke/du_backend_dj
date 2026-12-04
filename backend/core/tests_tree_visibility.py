@@ -151,3 +151,95 @@ class TreeVisibilityTests(TestCase):
             self.assertNotIn("GCB1", body, name)          # LS B's branch
             owner = json.dumps(self.client.get(f"/api/{name}/{self.team.id}/", {"requester_ir_id": "LDC1"}).json())
             self.assertIn("GCB1", owner, name)             # the LDC who runs the team sees all of it
+
+
+class AttendanceScopeTests(TreeVisibilityTests):
+    """Attendance is team data too: an LS takes and sees their own people, not the whole team's."""
+
+    def session(self, who, team=None):
+        from core.views.attendance import today_ist
+        return self.client.get(f"/api/attendance/session/{(team or self.team).id}/", {
+            "requester_ir_id": who, "kind": "association", "date": today_ist().isoformat()})
+
+    def mark(self, who, ids, team=None):
+        from core.views.attendance import today_ist
+        import json
+        return self.client.post("/api/attendance/mark/", data=json.dumps({
+            "requester_ir_id": who, "team_id": (team or self.team).id, "kind": "association",
+            "date": today_ist().isoformat(), "ir_ids": ids, "present": True}), content_type="application/json")
+
+    def people(self, who, team=None):
+        r = self.session(who, team)
+        self.assertEqual(r.status_code, 200, r.content)
+        return {p["ir_id"] for p in r.json()["people"]}
+
+    def test_an_ls_rolls_only_their_own_people(self):
+        # own downline + the people in their pocket (B1 sits in A's pocket), not LS B's branch
+        self.assertEqual(self.people("LSA"), {"LSA", "A1", "GCA", "GCA1", "B1"})
+        self.assertEqual(self.people("LSB"), {"LSB", "B1", "GCB", "GCB1"})
+
+    def test_the_ldc_who_runs_the_team_rolls_everyone(self):
+        self.assertEqual(len(self.people("LDC1")), 8)
+
+    def test_an_ls_cannot_mark_somebody_from_another_branch(self):
+        self.assertEqual(self.mark("LSA", ["GCB1"]).status_code, 400)
+        self.assertEqual(self.mark("LSA", ["A1", "B1"]).status_code, 200)    # own people and own pocket
+
+    def test_one_branch_does_not_see_the_others_marks(self):
+        self.mark("LDC1", ["A1", "GCB1"])
+        a = self.session("LSA").json()
+        b = self.session("LSB").json()
+        self.assertEqual(a["present_count"], 1)                              # A1 only; GCB1 is not theirs
+        self.assertEqual([p["ir_id"] for p in a["people"] if p["present"]], ["A1"])
+        self.assertEqual(b["present_count"], 1)                              # GCB1 only
+        # a branch with nothing of its own marked does not even see that a roll was taken
+        self.mark("LDC1", ["A1"]) ; Ir.objects.filter(ir_id="GCB1").update(status=False)
+        self.assertFalse(self.session("LSB").json()["taken"])
+
+    def test_the_team_list_and_report_count_only_the_viewers_people(self):
+        teams = self.client.get("/api/attendance/teams/LSA/").json()["teams"]
+        self.assertEqual({t["id"]: t["member_count"] for t in teams}[self.team.id], 5)
+        self.mark("LDC1", ["A1", "GCB1"])
+        rep = self.client.get("/api/attendance/report/LSA/", {"kind": "association", "team_id": self.team.id}).json()
+        self.assertEqual({p["ir_id"] for p in rep["people"]}, {"LSA", "A1", "GCA", "GCA1", "B1"})
+        self.assertEqual(rep["sessions"][-1]["present"], 1)
+
+    def test_a_co_ldc_rolls_only_their_own_people_on_a_shared_team(self):
+        self.assertEqual(self.people("LDC2", self.shared), {"LDC2", "D1"})
+        self.assertEqual(len(self.people("CTC1", self.shared)), 4)           # the CTC who made it
+
+
+class ManagementScopeTests(TreeVisibilityTests):
+    """The same rule for the Dreamers list, status changes and rank changes."""
+
+    def listed(self, who, flt="all"):
+        r = self.client.get(f"/api/ir_status_management/{who}/", {"limit": 100, "filter": flt})
+        self.assertEqual(r.status_code, 200, r.content)
+        return {row["ir_id"] for row in r.json()["results"]}
+
+    def test_a_co_ldc_does_not_manage_the_other_ldcs_people_on_a_shared_team(self):
+        listed = self.listed("LDC2")
+        self.assertIn("D1", listed)
+        self.assertNotIn("A1", listed)           # LDC1's person, on the shared team
+        self.assertNotIn("LDC1", listed)
+
+    def test_an_ldc_still_manages_everyone_on_a_team_they_created(self):
+        TeamMember.objects.create(team=self.team, ir=self.ldc1, role=TeamRole.LDC)   # the creator is on their own team
+        outsider = mk("OUT", L.IR, self.ctc2)
+        TeamMember.objects.create(team=self.team, ir=outsider, role=TeamRole.IR)     # from another branch, but their team
+        self.assertIn("OUT", self.listed("LDC1"))
+        self.assertNotIn("D1", self.listed("LDC1"))                                  # LDC2's person on the shared team
+        self.assertTrue({"LSA", "LSB", "A1", "B1", "GCB1"} <= self.listed("LDC1"))
+
+    def test_a_ctc_lists_and_promotes_only_their_own_tree(self):
+        player = mk("PLY1", L.PLAYER, self.c2_ir)          # a Player in CTC2's tree
+        own = mk("PLY2", L.PLAYER, self.a1)                # a Player in CTC1's tree
+        self.assertIn("PLY2", self.listed("CTC1", "players"))
+        self.assertNotIn("PLY1", self.listed("CTC1", "players"))
+        import json
+        def rank(actor, target):
+            return self.client.post("/api/change_access_level/", data=json.dumps({
+                "acting_ir_id": actor, "target_ir_id": target, "new_access_level": 4}), content_type="application/json")
+        self.assertEqual(rank("CTC1", "X2").status_code, 403)    # CTC2's person
+        self.assertEqual(rank("CTC1", "A1").status_code, 200)    # their own
+        self.assertEqual(rank("ADM", "X2").status_code, 200)     # the admin still can

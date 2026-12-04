@@ -57,7 +57,7 @@ def _resolve_members(viewer, params):
             return forbidden("Not authorized to view this pocket")
         if viewer.ir_access_level > AccessLevel.LS and not is_head:
             return forbidden("Only pocket heads can view their pocket details")
-        if viewer.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(viewer, pocket):
+        if viewer.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC) and not ls_can_see_pocket(viewer, pocket):
             return forbidden("You can only view pockets with your own people in them")
         ids = list(PocketMember.objects.filter(pocket=pocket, ir__status=True).values_list("ir_id", flat=True))
         allowed = visible_in_team(viewer, pocket.team) if viewer.ir_access_level <= AccessLevel.LS else None

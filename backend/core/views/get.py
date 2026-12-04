@@ -683,7 +683,7 @@ class GetTeamMembers(APIView):
 
             members = TeamMember.objects.filter(team_id=team_id, ir__status=True).select_related("ir", "ir__team_leader")
             # An LS sees their own pockets' people and their downline, not the whole team.
-            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC):
                 from core.utils.team_scope import visible_in_team
                 allowed = visible_in_team(requester, team)
                 if allowed is not None:
@@ -2738,7 +2738,7 @@ class GetTeamInfoTotal(APIView):
 
         links = TeamMember.objects.filter(team=team)
         # An LS, or a co-LDC, adds up only their own people (see team_scope).
-        if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+        if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC):
             from core.utils.team_scope import visible_in_team
             allowed = visible_in_team(requester, team)
             if allowed is not None:
@@ -2944,7 +2944,7 @@ class GetTeamUVTotal(APIView):
             
             links = TeamMember.objects.filter(team=team)
             # An LS, or a co-LDC, adds up only their own people (see team_scope).
-            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+            if requester_ir_id and requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC):
                 from core.utils.team_scope import visible_in_team
                 allowed = visible_in_team(requester, team)
                 if allowed is not None:
@@ -3076,7 +3076,7 @@ class GetVisibleTeams(APIView):
             ]
             ids = [m.ir_id for m in filtered]
             # An LS, or an LDC on a team they did not create, adds up only their own people.
-            if ir.ir_access_level in (AccessLevel.LS, AccessLevel.LDC):
+            if ir.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC):
                 from core.utils.team_scope import visible_in_team
                 allowed = visible_in_team(ir, team)
                 if allowed is not None:
@@ -3218,16 +3218,7 @@ class GetDownlineData(APIView):
             system_count = scope.filter(status=True).count()
             inactive_count = scope.filter(status=False).count()
         elif ir.ir_access_level == AccessLevel.LDC:
-            ldc_team_ids = (
-                TeamMember.objects
-                .filter(ir=ir)
-                .values_list('team_id', flat=True)
-            )
-            ldc_scope = (
-                TeamMember.objects.filter(team_id__in=ldc_team_ids)
-                .exclude(ir=ir)
-                .exclude(ir__ir_access_level=AccessLevel.PLAYER)
-            )
+            ldc_scope = ldc_team_scope(ir).exclude(ir__ir_access_level=AccessLevel.PLAYER)
             system_count = ldc_scope.filter(ir__status=True).values('ir_id').distinct().count()
             inactive_count = ldc_scope.filter(ir__status=False).values('ir_id').distinct().count()
         else:
@@ -3296,6 +3287,20 @@ class GetDownlineData(APIView):
 # ---------------------------------------------------
 # GET IRS FOR STATUS MANAGEMENT (LDC-only: subtree IRs w/ active status)
 # ---------------------------------------------------
+def ldc_team_scope(ldc):
+    """
+    The TeamMember rows an LDC answers for: the members of teams they are on, but on a
+    team they did not create only the ones from their own tree. Another LDC's people
+    on a shared team are not theirs. (Excludes the LDC themselves.)
+    """
+    team_ids = TeamMember.objects.filter(ir=ldc).values_list("team_id", flat=True)
+    return (
+        TeamMember.objects.filter(team_id__in=team_ids)
+        .exclude(ir=ldc)
+        .filter(Q(team__created_by=ldc) | Q(ir__hierarchy_path__startswith=ldc.hierarchy_path))
+    )
+
+
 def get_status_manageable_irs(requester):
     """
     The IRs a requester may activate/deactivate.
@@ -3321,14 +3326,7 @@ def get_status_manageable_irs(requester):
     if requester.ir_access_level == AccessLevel.ADMIN:
         return Ir.objects.exclude(ir_id=requester.ir_id)
     if requester.ir_access_level == AccessLevel.LDC:
-        team_ids = TeamMember.objects.filter(ir=requester).values_list("team_id", flat=True)
-        member_ids = (
-            TeamMember.objects
-            .filter(team_id__in=team_ids)
-            .exclude(ir=requester)
-            .values_list("ir_id", flat=True)
-            .distinct()
-        )
+        member_ids = ldc_team_scope(requester).values_list("ir_id", flat=True).distinct()
         return Ir.objects.filter(ir_id__in=member_ids)
     return requester.get_all_downlines().exclude(ir_id=requester.ir_id)
 
@@ -3516,14 +3514,7 @@ class GetReferrerCandidates(APIView):
         self_qs = Ir.objects.filter(ir_id=requester.ir_id)
 
         if requester.ir_access_level == AccessLevel.LDC:
-            team_ids = TeamMember.objects.filter(ir=requester).values_list('team_id', flat=True)
-            member_ids = (
-                TeamMember.objects
-                .filter(team_id__in=team_ids)
-                .exclude(ir=requester)
-                .values_list('ir_id', flat=True)
-                .distinct()
-            )
+            member_ids = ldc_team_scope(requester).values_list('ir_id', flat=True).distinct()
             queryset = Ir.objects.filter(ir_id__in=member_ids) | self_qs
         elif requester.ir_access_level == AccessLevel.ADMIN:
             queryset = Ir.objects.all()

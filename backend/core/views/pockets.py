@@ -242,7 +242,7 @@ class GetPocketDetail(APIView):
                     )
             
             # An LS (or a co-LDC) opens a pocket only if it holds their own people
-            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(requester, pocket):
+            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC) and not ls_can_see_pocket(requester, pocket):
                 return Response(
                     {"error": "You can only view pockets with your own people in them"},
                     status=status.HTTP_403_FORBIDDEN
@@ -772,7 +772,7 @@ class GetPocketTargets(APIView):
                         status=status.HTTP_403_FORBIDDEN
                     )
             
-            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC) and not ls_can_see_pocket(requester, pocket):
+            if requester.ir_access_level in (AccessLevel.LS, AccessLevel.LDC, AccessLevel.CTC) and not ls_can_see_pocket(requester, pocket):
                 return Response(
                     {"error": "You can only view pockets with your own people in them"},
                     status=status.HTTP_403_FORBIDDEN
