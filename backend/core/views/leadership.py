@@ -352,11 +352,33 @@ def _history(ir_id):
     return out
 
 
+def _camp_leader(requester_id, ir_id):
+    """(leader, error_response) — whose camp dates this requester may read and change.
+
+    An admin: any leader. A CTC or LDC: themselves, and the leaders under them that
+    they can already see (an LDC's LSs and PROs). Nobody else.
+    """
+    requester = Ir.objects.filter(ir_id=requester_id).first() if requester_id else None
+    if not requester:
+        return None, Response({"detail": "Requester IR not found"}, status=status.HTTP_404_NOT_FOUND)
+    if requester.ir_access_level > AccessLevel.LDC:
+        return None, Response({"detail": "Only an LDC or above can add camp dates"}, status=status.HTTP_403_FORBIDDEN)
+    leader = _leaders().filter(ir_id=ir_id or "").first()
+    if not leader:
+        return None, _bad("Only a CTC, LDC, LS or PRO can have camps", status.HTTP_404_NOT_FOUND)
+    if requester.ir_access_level != AccessLevel.ADMIN and leader.ir_id != requester.ir_id:
+        if leader.ir_access_level <= requester.ir_access_level or not requester.can_view_ir(leader):
+            return None, Response({"detail": "Not authorized for this person"}, status=status.HTTP_403_FORBIDDEN)
+    return leader, None
+
+
 class LeaderCampDates(APIView):
     """
     One leader's camp dates, straight from their card (so old camps can be filled in
-    without creating each camp in the Camps list first).
+    without creating each camp in the Camps list first). The admin, and CTCs and LDCs
+    for themselves and the leaders under them.
 
+    GET    /api/leadership/camp_dates/?requester_ir_id=&ir_id=   their dates, per camp, newest first
     POST   /api/leadership/camp_dates/  {requester_ir_id, ir_id, rank, date}
            They went to the <rank> camp held on <date>: the camp of that kind on that
            day is used, or made if there is none. Safe to repeat.
@@ -364,13 +386,16 @@ class LeaderCampDates(APIView):
            They did not go to that camp after all. The camp itself stays.
     """
 
-    def post(self, request):
-        _, denied = _admin(request.data.get("requester_ir_id"))
+    def get(self, request):
+        leader, denied = _camp_leader(request.GET.get("requester_ir_id"), request.GET.get("ir_id"))
         if denied:
             return denied
-        leader = _leaders().filter(ir_id=request.data.get("ir_id") or "").first()
-        if not leader:
-            return _bad("Only a CTC, LDC, LS or PRO can have camps", status.HTTP_404_NOT_FOUND)
+        return Response({"camps": _history(leader.ir_id)})
+
+    def post(self, request):
+        leader, denied = _camp_leader(request.data.get("requester_ir_id"), request.data.get("ir_id"))
+        if denied:
+            return denied
         rank, error = _clean_rank(request.data.get("rank"))
         if error:
             return error
@@ -389,12 +414,9 @@ class LeaderCampDates(APIView):
         return Response({"camps": _history(leader.ir_id)})
 
     def delete(self, request):
-        _, denied = _admin(request.GET.get("requester_ir_id"))
+        leader, denied = _camp_leader(request.GET.get("requester_ir_id"), request.GET.get("ir_id"))
         if denied:
             return denied
-        leader = _leaders().filter(ir_id=request.GET.get("ir_id") or "").first()
-        if not leader:
-            return _bad("Leader not found", status.HTTP_404_NOT_FOUND)
         try:
             camp_id = int(request.GET.get("camp_id"))
         except (TypeError, ValueError):

@@ -335,9 +335,27 @@ class LeadershipTrackerTests(TestCase):
         self.assertEqual(self.add_date("LS1", "pro", "soon").status_code, 400)
         self.assertEqual(self.add_date("LS1", "boss", "2024-02-10").status_code, 400)
 
-    def test_only_an_admin_adds_and_only_to_a_leader(self):
-        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="CTC1").status_code, 403)
+    def test_only_a_leader_is_listed_and_only_ldc_and_above_add(self):
         self.assertEqual(self.add_date("IR1", "pro", "2024-02-10").status_code, 404)
+        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="LS1").status_code, 403)
+        self.assertEqual(self.add_date("PRO1", "pro", "2024-02-10", viewer="PRO1").status_code, 403)
+
+    def test_an_ldc_adds_for_their_own_leaders_and_themselves(self):
+        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="LDC1").status_code, 200)   # their LS
+        self.assertEqual(self.add_date("PRO1", "pro", "2024-02-10", viewer="LDC1").status_code, 200)  # their PRO
+        self.assertEqual(self.add_date("LDC1", "ls", "2024-02-10", viewer="LDC1").status_code, 200)   # themselves
+        got = self.client.get("/api/leadership/camp_dates/?requester_ir_id=LDC1&ir_id=LS1").json()
+        self.assertEqual(len(got["camps"]["pro"]), 1)
+
+    def test_an_ldc_cannot_touch_someone_elses_leaders_or_those_above(self):
+        self.assertEqual(self.add_date("PRO2", "pro", "2024-02-10", viewer="LDC1").status_code, 403)   # under LDC2
+        self.assertEqual(self.add_date("CTC1", "ctc", "2024-02-10", viewer="LDC1").status_code, 403)   # above them
+        self.assertEqual(self.add_date("LDC2", "ldc", "2024-02-10", viewer="LDC1").status_code, 403)   # a peer
+        self.assertEqual(self.client.get("/api/leadership/camp_dates/?requester_ir_id=LDC1&ir_id=PRO2").status_code, 403)
+
+    def test_a_ctc_adds_for_their_downline(self):
+        self.assertEqual(self.add_date("LS1", "pro", "2024-02-10", viewer="CTC1").status_code, 200)
+        self.assertEqual(self.add_date("PRO2", "pro", "2024-02-10", viewer="CTC1").status_code, 403)   # under CTC2
 
     def test_a_date_can_be_taken_off(self):
         r = self.add_date("LS1", "pro", "2024-02-10")
